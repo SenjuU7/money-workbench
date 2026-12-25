@@ -1,5 +1,5 @@
 # Sen-Money
-![Uploading Gemini_Generated_Image_b8925ec1cfc9d95f.jpeg…]()
+
 
 Personal Expense & Income Analytics Workbench — Win32/GDI desktop app dengan C++20 Modules.
 
