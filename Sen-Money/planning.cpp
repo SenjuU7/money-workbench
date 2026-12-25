@@ -1,0 +1,193 @@
+module;
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+module SenMoney.planning;
+
+import SenMoney.expense;
+
+namespace {
+
+	std::string norm_key(std::string_view sv) {
+		std::string out;
+		out.reserve(sv.size());
+		for (char c : sv) {
+			if (c != ' ' && c != '\t') out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+		}
+		return out;
+	}
+
+	int days_in_month_gregorian(int year, unsigned month) noexcept {
+		static constexpr int mdays[] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+		if (month == 2) {
+			const bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+			return leap ? 29 : 28;
+		}
+		if (month < 1 || month > 12) return 30;
+		return mdays[month - 1];
+	}
+
+	// today + n months, hari di-clamp ke akhir bulan
+	std::chrono::year_month_day add_months_clamped(
+		std::chrono::year_month_day ymd, int months) {
+		const int total = static_cast<int>(ymd.year()) * 12 + static_cast<unsigned>(ymd.month()) - 1 + months;
+		const int ny = total / 12;
+		const unsigned nm = static_cast<unsigned>(total % 12 + 1);
+		const unsigned nd = std::min(static_cast<unsigned>(ymd.day()),
+			static_cast<unsigned>(days_in_month_gregorian(ny, nm)));
+		return { std::chrono::year{ ny }, std::chrono::month{ nm }, std::chrono::day{ nd } };
+	}
+
+} // namespace
+
+NetWorthResult compute_net_worth(
+	std::span<const Expense> items,
+	std::span<const Account> accounts,
+	std::chrono::sys_days today) {
+	NetWorthResult res{};
+	if (accounts.empty() && items.empty()) return res;
+
+	// index akun berdasarkan nama ternormalisasi; index terakhir = Unassigned
+	std::unordered_map<std::string, std::size_t> accIdx;
+	for (std::size_t i = 0; i < accounts.size(); ++i) {
+		accIdx[norm_key(accounts[i].name)] = i;
+	}
+	constexpr std::size_t kUnassigned = static_cast<std::size_t>(-1);
+	const std::size_t nAcc = accounts.size() + 1; // +1 unassigned
+
+	struct Flow { std::chrono::sys_days day; std::int64_t cents; std::size_t acc; };
+	std::vector<Flow> flows;
+	flows.reserve(items.size());
+
+	std::chrono::sys_days earliest = today;
+	bool haveTxn = false;
+	for (const auto& e : items) {
+		if (!e.date.ok()) continue;
+		const std::chrono::sys_days d{ e.date };
+		if (!haveTxn || d < earliest) earliest = d;
+		haveTxn = true;
+		const std::int64_t signedCents = is_income(e) ? e.amountCents : -e.amountCents;
+		const auto it = accIdx.find(norm_key(e.account));
+		flows.push_back(Flow{ d, signedCents, (it == accIdx.end()) ? kUnassigned : it->second });
+	}
+
+	// saldo per akun per hari: map<day, vector<delta per bucket>>
+	std::map<std::chrono::sys_days, std::vector<std::int64_t>> daily;
+	for (const auto& f : flows) {
+		auto& v = daily[f.day];
+		if (v.size() < nAcc) v.resize(nAcc, 0);
+		const std::size_t slot = (f.acc == kUnassigned) ? accounts.size() : f.acc;
+		v[slot] += f.cents;
+	}
+
+	// opening per bucket (sudah IDR); unassigned opening = 0
+	std::vector<std::int64_t> bal(accounts.size() + 1, 0);
+	for (std::size_t i = 0; i < accounts.size(); ++i) bal[i] = accounts[i].openingCents;
+
+	// mulai series sehari sebelum transaksi pertama agar opening terlihat
+	std::chrono::sys_days cursor = haveTxn ? (earliest - std::chrono::days{ 1 }) : today;
+	if (cursor > today) cursor = today;
+
+	std::int64_t total = 0;
+	for (std::int64_t b : bal) total += b;
+	std::int64_t assigned = 0;
+	for (std::size_t i = 0; i < accounts.size(); ++i) assigned += bal[i];
+
+	// bangun series harian dari cursor s/d today
+	for (auto d = cursor; d <= today; d += std::chrono::days{ 1 }) {
+		const auto it = daily.find(d);
+		if (it != daily.end()) {
+			for (std::size_t i = 0; i < nAcc; ++i) {
+				bal[i] += it->second[i];
+				total += it->second[i];
+				if (i < accounts.size()) assigned += it->second[i];
+			}
+		}
+		res.series.push_back(NetWorthPoint{ d, total, assigned });
+	}
+
+	// ringkasan saldo akun saat ini
+	res.accounts.reserve(accounts.size() + 1);
+	for (std::size_t i = 0; i < accounts.size(); ++i) {
+		std::size_t cnt = 0;
+		for (const auto& e : items) {
+			if (e.date.ok() && norm_key(e.account) == norm_key(accounts[i].name)) ++cnt;
+		}
+		res.accounts.push_back(AccountBalance{
+			.name = accounts[i].name,
+			.currency = accounts[i].currency,
+			.openingCents = accounts[i].openingCents,
+			.balanceCents = bal[i],
+			.txnCount = cnt });
+	}
+	{
+		std::size_t cnt = 0;
+		for (const auto& e : items) {
+			if (!e.date.ok()) continue;
+			if (accIdx.find(norm_key(e.account)) == accIdx.end()) ++cnt;
+		}
+		res.accounts.push_back(AccountBalance{
+			.name = "Tanpa Rekening",
+			.currency = "IDR",
+			.openingCents = 0,
+			.balanceCents = bal[accounts.size()],
+			.txnCount = cnt });
+	}
+	res.unassignedCents = bal[accounts.size()];
+	return res;
+}
+
+GoalEvaluation evaluate_goal(
+	const SavingsGoal& goal,
+	std::span<const Expense> items,
+	std::chrono::sys_days today) {
+	GoalEvaluation g{};
+	if (goal.targetCents <= 0 || goal.savedCents < 0) return g;
+	g.valid = true;
+	g.progressPct = (goal.targetCents > 0)
+		? (100.0 * static_cast<double>(goal.savedCents) / static_cast<double>(goal.targetCents))
+		: 0.0;
+
+	// net per bulan kalender
+	std::map<int, std::int64_t> monthNet; // key = year*12 + (month-1)
+	for (const auto& e : items) {
+		if (!e.date.ok()) continue;
+		const int key = static_cast<int>(e.date.year()) * 12 + static_cast<unsigned>(e.date.month()) - 1;
+		monthNet[key] += is_income(e) ? e.amountCents : -e.amountCents;
+	}
+	if (monthNet.empty()) {
+		g.monthsNeeded = -1;
+		return g;
+	}
+	double sum = 0.0;
+	for (const auto& [k, v] : monthNet) sum += static_cast<double>(v);
+	g.monthlyNetCents = sum / static_cast<double>(monthNet.size());
+
+	const std::int64_t remaining = goal.targetCents - goal.savedCents;
+	if (remaining <= 0) {
+		g.monthsNeeded = 0;
+		g.projectedDate = std::chrono::year_month_day{ today };
+		g.onTrack = true;
+		return g;
+	}
+	if (g.monthlyNetCents <= 0.0) {
+		g.monthsNeeded = -1;
+		g.onTrack = false;
+		return g;
+	}
+	g.monthsNeeded = static_cast<int>(std::ceil(static_cast<double>(remaining) / g.monthlyNetCents));
+	const auto ymd = std::chrono::year_month_day{ today };
+	g.projectedDate = add_months_clamped(ymd, g.monthsNeeded);
+	g.onTrack = !goal.deadline.ok() || (*g.projectedDate <= goal.deadline);
+	return g;
+}
