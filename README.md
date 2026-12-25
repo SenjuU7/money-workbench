@@ -1,4 +1,5 @@
-![Uploading Gemini_Generated_Image_b8925ec1cfc9d95f.jpeg…]()
+
+<img width="2688" height="1512" alt="Gemini_Generated_Image_b8925ec1cfc9d95f" src="https://github.com/user-attachments/assets/10160d51-19bb-4c43-bcea-4fabb1c37062" />
 # Sen-Money
 
 
