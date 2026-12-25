@@ -1,3 +1,4 @@
+![Uploading Gemini_Generated_Image_b8925ec1cfc9d95f.jpeg…]()
 # Sen-Money
 
 
