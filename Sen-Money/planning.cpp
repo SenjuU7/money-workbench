@@ -55,15 +55,33 @@ NetWorthResult compute_net_worth(
 	std::span<const Account> accounts,
 	std::chrono::sys_days today) {
 	NetWorthResult res{};
-	if (accounts.empty() && items.empty()) return res;
+
+	// Akun bernama kosong = konfigurasi bucket "Unassigned" (opening + currency
+	// yang bisa diedit user). Bukan akun nyata: tidak masuk accIdx, opening-nya
+	// masuk ke slot pseudo di akhir.
+	std::vector<Account> real;
+	real.reserve(accounts.size());
+	const Account* pseudoCfg = nullptr;
+	for (const auto& a : accounts) {
+		if (norm_key(a.name).empty()) {
+			if (!pseudoCfg) pseudoCfg = &a;
+		}
+		else {
+			real.push_back(a);
+		}
+	}
+	const std::int64_t pseudoOpening = pseudoCfg ? pseudoCfg->openingCents : 0;
+	const std::string pseudoCcy = pseudoCfg ? pseudoCfg->currency : std::string("IDR");
+
+	if (real.empty() && pseudoCfg == nullptr && items.empty()) return res;
 
 	// index akun berdasarkan nama ternormalisasi; index terakhir = Unassigned
 	std::unordered_map<std::string, std::size_t> accIdx;
-	for (std::size_t i = 0; i < accounts.size(); ++i) {
-		accIdx[norm_key(accounts[i].name)] = i;
+	for (std::size_t i = 0; i < real.size(); ++i) {
+		accIdx[norm_key(real[i].name)] = i;
 	}
 	constexpr std::size_t kUnassigned = static_cast<std::size_t>(-1);
-	const std::size_t nAcc = accounts.size() + 1; // +1 unassigned
+	const std::size_t nAcc = real.size() + 1; // +1 unassigned
 
 	struct Flow { std::chrono::sys_days day; std::int64_t cents; std::size_t acc; };
 	std::vector<Flow> flows;
@@ -86,13 +104,14 @@ NetWorthResult compute_net_worth(
 	for (const auto& f : flows) {
 		auto& v = daily[f.day];
 		if (v.size() < nAcc) v.resize(nAcc, 0);
-		const std::size_t slot = (f.acc == kUnassigned) ? accounts.size() : f.acc;
+		const std::size_t slot = (f.acc == kUnassigned) ? real.size() : f.acc;
 		v[slot] += f.cents;
 	}
 
-	// opening per bucket (sudah IDR); unassigned opening = 0
-	std::vector<std::int64_t> bal(accounts.size() + 1, 0);
-	for (std::size_t i = 0; i < accounts.size(); ++i) bal[i] = accounts[i].openingCents;
+	// opening per bucket (sudah IDR); pseudo bucket pakai opening dari config
+	std::vector<std::int64_t> bal(real.size() + 1, 0);
+	for (std::size_t i = 0; i < real.size(); ++i) bal[i] = real[i].openingCents;
+	bal[real.size()] = pseudoOpening;
 
 	// mulai series sehari sebelum transaksi pertama agar opening terlihat
 	std::chrono::sys_days cursor = haveTxn ? (earliest - std::chrono::days{ 1 }) : today;
@@ -101,7 +120,7 @@ NetWorthResult compute_net_worth(
 	std::int64_t total = 0;
 	for (std::int64_t b : bal) total += b;
 	std::int64_t assigned = 0;
-	for (std::size_t i = 0; i < accounts.size(); ++i) assigned += bal[i];
+	for (std::size_t i = 0; i < real.size(); ++i) assigned += bal[i];
 
 	// bangun series harian dari cursor s/d today
 	for (auto d = cursor; d <= today; d += std::chrono::days{ 1 }) {
@@ -110,23 +129,23 @@ NetWorthResult compute_net_worth(
 			for (std::size_t i = 0; i < nAcc; ++i) {
 				bal[i] += it->second[i];
 				total += it->second[i];
-				if (i < accounts.size()) assigned += it->second[i];
+				if (i < real.size()) assigned += it->second[i];
 			}
 		}
 		res.series.push_back(NetWorthPoint{ d, total, assigned });
 	}
 
 	// ringkasan saldo akun saat ini
-	res.accounts.reserve(accounts.size() + 1);
-	for (std::size_t i = 0; i < accounts.size(); ++i) {
+	res.accounts.reserve(real.size() + 1);
+	for (std::size_t i = 0; i < real.size(); ++i) {
 		std::size_t cnt = 0;
 		for (const auto& e : items) {
-			if (e.date.ok() && norm_key(e.account) == norm_key(accounts[i].name)) ++cnt;
+			if (e.date.ok() && norm_key(e.account) == norm_key(real[i].name)) ++cnt;
 		}
 		res.accounts.push_back(AccountBalance{
-			.name = accounts[i].name,
-			.currency = accounts[i].currency,
-			.openingCents = accounts[i].openingCents,
+			.name = real[i].name,
+			.currency = real[i].currency,
+			.openingCents = real[i].openingCents,
 			.balanceCents = bal[i],
 			.txnCount = cnt });
 	}
@@ -137,13 +156,13 @@ NetWorthResult compute_net_worth(
 			if (accIdx.find(norm_key(e.account)) == accIdx.end()) ++cnt;
 		}
 		res.accounts.push_back(AccountBalance{
-			.name = "Tanpa Rekening",
-			.currency = "IDR",
-			.openingCents = 0,
-			.balanceCents = bal[accounts.size()],
+			.name = "Unassigned",
+			.currency = pseudoCcy,
+			.openingCents = pseudoOpening,
+			.balanceCents = bal[real.size()],
 			.txnCount = cnt });
 	}
-	res.unassignedCents = bal[accounts.size()];
+	res.unassignedCents = bal[real.size()];
 	return res;
 }
 

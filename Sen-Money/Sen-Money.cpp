@@ -99,6 +99,7 @@ namespace {
 	constexpr int ID_BTN_RESET = 1061;
 	constexpr int ID_BTN_SPLIT = 1062;
 	constexpr int ID_BTN_PDF = 1063;
+	constexpr int ID_BTN_GOAL_EDIT = 1064;
 	constexpr int ID_EDT_DATE_FROM = 1044;
 	constexpr int ID_EDT_DATE_TO = 1045;
 	constexpr int ID_PNL_NETWORTH = 1046;
@@ -109,6 +110,7 @@ namespace {
 	constexpr int ID_EDT_ACC_CCY = 1051;
 	constexpr int ID_BTN_ACC_ADD = 1052;
 	constexpr int ID_BTN_ACC_DEL = 1053;
+	constexpr int ID_BTN_ACC_EDIT = 1065;
 	constexpr int ID_LV_GOALS = 1054;
 	constexpr int ID_EDT_GOAL_NAME = 1055;
 	constexpr int ID_EDT_GOAL_TARGET = 1056;
@@ -121,6 +123,7 @@ namespace {
 	constexpr int IDM_CTX_DUP = 2002;
 	constexpr int IDM_CTX_DEL = 2003;
 	constexpr int IDM_CTX_SETCAT = 2004;
+	constexpr int IDM_CTX_SETACC = 2005;
 
 	struct Theme {
 		COLORREF bgApp{ RGB(241, 245, 249) };
@@ -232,6 +235,7 @@ namespace {
 		HWND lblAccCcy{};
 		HWND edtAccCcy{};
 		HWND btnAccAdd{};
+		HWND btnAccEdit{};
 		HWND btnAccDel{};
 
 		// Tab 6: Planning (Goals + Cash Flow)
@@ -246,6 +250,7 @@ namespace {
 		HWND lblGoalDeadline{};
 		HWND edtGoalDeadline{};
 		HWND btnGoalAdd{};
+		HWND btnGoalEdit{};
 		HWND btnGoalDel{};
 		HWND lblCfHdr{};
 		HWND listCashflow{};
@@ -287,6 +292,8 @@ namespace {
 		bool sortAsc{ false };
 		bool dirty{ false };
 		std::optional<std::size_t> editingIndex{};
+		std::optional<std::size_t> editingGoal{};
+		std::optional<std::size_t> editingAccount{};
 		std::int64_t filteredTotalCents{ 0 };
 		std::int64_t filteredIncomeCents{ 0 };
 		std::optional<std::filesystem::file_time_type> lastCsvMtime{};
@@ -669,9 +676,12 @@ namespace {
 			a.name = cols[0];
 			a.currency = cols[1].empty() ? "IDR" : cols[1];
 			a.openingCents = double_to_cents(std::strtod(cols[2].c_str(), nullptr));
-			if (a.name.empty()) continue;
 			app.accounts.push_back(std::move(a));
 		}
+		// Baris nama kosong = konfigurasi bucket "Unassigned" — selalu di akhir
+		// agar index baris listview tetap selaras dengan app.accounts.
+		std::stable_partition(app.accounts.begin(), app.accounts.end(),
+			[](const Account& a) { return a.name.find_first_not_of(" \t") != std::string::npos; });
 	}
 
 	bool save_accounts_csv(const AppRuntime& app) {
@@ -684,6 +694,42 @@ namespace {
 				<< cents_to_double(a.openingCents) << '\n';
 		}
 		return static_cast<bool>(out);
+	}
+
+	// Auto-register akun yang muncul di field account transaksi tapi belum ada
+	// di accounts.csv — supaya tab Net Worth tidak menumpuk semuanya ke
+	// "Unassigned". Akun baru disisipkan SEBELUM entri pseudo (nama kosong).
+	void sync_accounts_from_transactions(AppRuntime& app) {
+		if (!app.controller) return;
+		auto norm = [](std::string_view s) {
+			std::string o;
+			o.reserve(s.size());
+			for (char c : s) {
+				if (c != ' ' && c != '\t') o.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+			}
+			return o;
+		};
+		std::unordered_set<std::string> have;
+		for (const auto& a : app.accounts) have.insert(norm(a.name));
+
+		auto ins = std::find_if(app.accounts.begin(), app.accounts.end(),
+			[](const Account& a) { return a.name.find_first_not_of(" \t") == std::string::npos; });
+		bool added = false;
+		for (const auto& e : app.controller->items()) {
+			std::string acc = e.account;
+			const auto b = acc.find_first_not_of(" \t");
+			if (b == std::string::npos) continue;
+			acc = acc.substr(b, acc.find_last_not_of(" \t") - b + 1);
+			const std::string key = norm(acc);
+			if (key.empty() || !have.insert(key).second) continue;
+			Account a{};
+			a.name = acc;
+			a.currency = e.currency.empty() ? "IDR" : e.currency;
+			a.openingCents = 0;
+			ins = std::next(app.accounts.insert(ins, std::move(a)));
+			added = true;
+		}
+		if (added) save_accounts_csv(app);
 	}
 
 	void load_goals_csv(AppRuntime& app) {
@@ -769,6 +815,44 @@ namespace {
 		if (app.ui.status) {
 			SendMessageW(app.ui.status, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(msg));
 		}
+	}
+
+	// Muat goal terpilih ke form inline; editingGoal menandai target update
+	// sehingga rename nama goal tetap mengupdate baris yang sama.
+	void load_goal_into_form(AppRuntime& app, std::size_t idx) {
+		if (!app.controller || idx >= app.goals.size()) return;
+		const auto& g = app.goals[idx];
+		app.editingGoal = idx;
+		SetWindowTextW(app.ui.edtGoalName, utf8_to_wide(g.name).c_str());
+		SetWindowTextW(app.ui.edtGoalTarget, format_cents_w(g.targetCents).c_str());
+		SetWindowTextW(app.ui.edtGoalSaved, format_cents_w(g.savedCents).c_str());
+		SetWindowTextW(app.ui.edtGoalDeadline,
+			g.deadline.ok() ? format_date_w(g.deadline).c_str() : L"");
+		wchar_t st[160]{};
+		swprintf_s(st, L"Editing goal '%s' - change fields then Add/Update.", utf8_to_wide(g.name).c_str());
+		set_status(app, st);
+	}
+
+	// Muat akun terpilih ke form; nilai diambil dari app.accounts (currency
+	// asli), bukan netWorth.accounts yang sudah terkonversi IDR.
+	// Baris "Unassigned" (name kosong) = konfigurasi bucket pseudo.
+	void load_account_into_form(AppRuntime& app, std::size_t idx) {
+		if (!app.controller || idx >= app.accounts.size()) return;
+		const auto& a = app.accounts[idx];
+		app.editingAccount = idx;
+		if (a.name.find_first_not_of(" \t") == std::string::npos) {
+			SetWindowTextW(app.ui.edtAccName, L"(Unassigned)");
+			SetWindowTextW(app.ui.edtAccOpen, format_cents_w(a.openingCents).c_str());
+			SetWindowTextW(app.ui.edtAccCcy, utf8_to_wide(a.currency).c_str());
+			set_status(app, L"Editing 'Unassigned' bucket - set opening balance & currency, then Add/Update.");
+			return;
+		}
+		SetWindowTextW(app.ui.edtAccName, utf8_to_wide(a.name).c_str());
+		SetWindowTextW(app.ui.edtAccOpen, format_cents_w(a.openingCents).c_str());
+		SetWindowTextW(app.ui.edtAccCcy, utf8_to_wide(a.currency).c_str());
+		wchar_t st[160]{};
+		swprintf_s(st, L"Editing account '%s' - change fields then Add/Update.", utf8_to_wide(a.name).c_str());
+		set_status(app, st);
 	}
 
 	std::filesystem::path fxrates_csv_path(const std::filesystem::path& csvPath) {
@@ -986,6 +1070,7 @@ namespace {
 		ShowWindow(app.ui.lblAccCcy, s5);
 		ShowWindow(app.ui.edtAccCcy, s5);
 		ShowWindow(app.ui.btnAccAdd, s5);
+		ShowWindow(app.ui.btnAccEdit, s5);
 		ShowWindow(app.ui.btnAccDel, s5);
 
 		ShowWindow(app.ui.lblGoalHdr, s6);
@@ -999,6 +1084,7 @@ namespace {
 		ShowWindow(app.ui.lblGoalDeadline, s6);
 		ShowWindow(app.ui.edtGoalDeadline, s6);
 		ShowWindow(app.ui.btnGoalAdd, s6);
+		ShowWindow(app.ui.btnGoalEdit, s6);
 		ShowWindow(app.ui.btnGoalDel, s6);
 		ShowWindow(app.ui.lblCfHdr, s6);
 		ShowWindow(app.ui.listCashflow, s6);
@@ -1818,7 +1904,7 @@ namespace {
 		if (series.size() < 2) {
 			SelectObject(mem, app.ui.fontBody);
 			SetTextColor(mem, app.ui.theme.textMuted);
-			TextOutW(mem, 14, 20, L"No data yet — add accounts below or log transactions.", 53);
+			TextOutW(mem, 14, 20, L"No data yet - add accounts below or log transactions.", static_cast<int>(wcslen(L"No data yet - add accounts below or log transactions.")));
 			SelectObject(mem, oldBrush);
 			SelectObject(mem, oldPen);
 			DeleteObject(borderPen);
@@ -1922,7 +2008,7 @@ namespace {
 		SetBkMode(mem, TRANSPARENT);
 		SelectObject(mem, app.ui.fontBold);
 		SetTextColor(mem, app.ui.theme.textMain);
-		TextOutW(mem, 14, 12, L"Pareto 80/20 — Cumulative Share", 31);
+		TextOutW(mem, 14, 12, L"Pareto 80/20 - Cumulative Share", static_cast<int>(wcslen(L"Pareto 80/20 - Cumulative Share")));
 
 		const auto& metrics = app.snapshot.metrics;
 
@@ -2016,9 +2102,15 @@ namespace {
 			}
 		}
 
+		// Tinggi baris dinamis: 7 kategori harus selalu muat di atas footer burn-rate,
+		// berapapun tinggi panel (window bisa di-resize kecil).
+		const int nCat = static_cast<int>(std::size(kCategories));
+		const int rowH = std::clamp((h - 58 - 64) / nCat, 26, 46);
+		const int barH = std::min(12, rowH - 18);
+
 		int y = 58;
 		std::int64_t totalBudget = 0;
-		for (std::size_t i = 0; i < std::size(kCategories); ++i) {
+		for (std::size_t i = 0; i < static_cast<std::size_t>(nCat); ++i) {
 			const std::int64_t actual = actualByCat[i];
 			const std::int64_t bgt = app.budgetsCents[i];
 			totalBudget += bgt;
@@ -2029,7 +2121,8 @@ namespace {
 			swprintf_s(line, L"%s: %s / %s", kCategories[i], format_cents_w(actual).c_str(), format_cents_w(bgt).c_str());
 			TextOutW(mem, 14, y, line, static_cast<int>(wcslen(line)));
 
-			RECT barBg{ 14, y + 20, std::max(80, w - 18), y + 32 };
+			const int barTop = y + rowH - barH - 6;
+			RECT barBg{ 14, barTop, std::max(80, w - 18), barTop + barH };
 			HBRUSH brTrack = CreateSolidBrush(RGB(226, 232, 240));
 			FillRect(mem, &barBg, brTrack);
 			DeleteObject(brTrack);
@@ -2042,7 +2135,7 @@ namespace {
 			FillRect(mem, &fill, brFill);
 			DeleteObject(brFill);
 
-			y += 46;
+			y += rowH;
 		}
 
 		if (!scope.empty()) {
@@ -2218,7 +2311,7 @@ namespace {
 		SetBkMode(mem, TRANSPARENT);
 		SelectObject(mem, app.ui.fontBold);
 		SetTextColor(mem, app.ui.theme.textMain);
-		TextOutW(mem, 14, 12, L"Summary — MoM / Runway / Risk", 29);
+		TextOutW(mem, 14, 12, L"Summary - MoM / Runway / Risk", static_cast<int>(wcslen(L"Summary - MoM / Runway / Risk")));
 
 		if (app.controller) {
 			const auto all = app.controller->items();
@@ -2242,14 +2335,21 @@ namespace {
 			SelectObject(mem, app.ui.fontBody);
 			if (yy > 0) {
 				const auto mom = compute_mom_comparison(all, yy, mm);
+				wchar_t pctBuf[32]{};
+				if (mom.hasPrevious && mom.previousCents != 0) {
+					swprintf_s(pctBuf, L"%.1f%%", mom.deltaPct);
+				}
+				else {
+					wcscpy_s(pctBuf, mom.hasCurrent ? L"n/a (no prev)" : L"n/a");
+				}
 				wchar_t momTxt[256]{};
-				swprintf_s(momTxt, L"MoM %04d-%02u: cur %s | prev %s | delta %s%s (%.1f%%)",
+				swprintf_s(momTxt, L"MoM %04d-%02u: cur %s | prev %s | delta %s%s (%s)",
 					yy, mm,
 					format_cents_w(mom.currentCents).c_str(),
 					format_cents_w(mom.previousCents).c_str(),
 					mom.deltaCents >= 0 ? L"+" : L"",
 					format_cents_w(mom.deltaCents).c_str(),
-					mom.deltaPct);
+					pctBuf);
 				TextOutW(mem, 14, y, momTxt, static_cast<int>(wcslen(momTxt)));
 				y += 22;
 			}
@@ -2293,7 +2393,7 @@ namespace {
 			const auto& fc = app.snapshot.forecast;
 			if (fc.sufficientData) {
 				wchar_t fcTxt[320]{};
-				swprintf_s(fcTxt, L"30-day forecast: %s [80%%: %s – %s | 95%%: %s – %s] rmse %s",
+				swprintf_s(fcTxt, L"30-day forecast: %s [80%%: %s - %s | 95%%: %s - %s] rmse %s",
 					format_cents_w(static_cast<std::int64_t>(std::llround(fc.pointCents))).c_str(),
 					format_cents_w(static_cast<std::int64_t>(std::llround(fc.lo80Cents))).c_str(),
 					format_cents_w(static_cast<std::int64_t>(std::llround(fc.hi80Cents))).c_str(),
@@ -2318,7 +2418,7 @@ namespace {
 
 			wchar_t ciTxt[384]{};
 			swprintf_s(ciTxt,
-				L"Savings rate CI95 [%.1f%% – %.1f%%] (avg %.1f%%) | spend/day CI95 [%s – %s]",
+				L"Savings rate CI95 [%.1f%% - %.1f%%] (avg %.1f%%) | spend/day CI95 [%s - %s]",
 				app.snapshot.savingsRateCi.lo * 100.0, app.snapshot.savingsRateCi.hi * 100.0,
 				app.snapshot.savingsRateCi.mean * 100.0,
 				format_cents_w(static_cast<std::int64_t>(std::llround(app.snapshot.meanSpendCi.lo))).c_str(),
@@ -2536,6 +2636,8 @@ namespace {
 			ax += 94;
 			SetWindowPos(app.ui.btnAccAdd, nullptr, ax, fy, 90, ctlH, SWP_NOZORDER);
 			ax += 96;
+			SetWindowPos(app.ui.btnAccEdit, nullptr, ax, fy, 56, ctlH, SWP_NOZORDER);
+			ax += 62;
 			SetWindowPos(app.ui.btnAccDel, nullptr, ax, fy, 70, ctlH, SWP_NOZORDER);
 		}
 
@@ -2562,6 +2664,8 @@ namespace {
 			gx += 166;
 			SetWindowPos(app.ui.btnGoalAdd, nullptr, gx, fy, 90, ctlH, SWP_NOZORDER);
 			gx += 96;
+			SetWindowPos(app.ui.btnGoalEdit, nullptr, gx, fy, 56, ctlH, SWP_NOZORDER);
+			gx += 62;
 			SetWindowPos(app.ui.btnGoalDel, nullptr, gx, fy, 70, ctlH, SWP_NOZORDER);
 			const int cfHdrY = fy + formH6 + 2;
 			SetWindowPos(app.ui.lblCfHdr, nullptr, inner.left, cfHdrY, iw, 18, SWP_NOZORDER);
@@ -2862,7 +2966,7 @@ namespace {
 				: (ev.monthsNeeded < 0 ? L"No savings" : (ev.onTrack ? L"On track" : L"Behind"));
 			std::wstring line = utf8_to_wide(g.name) + L": " + format_cents_w(g.savedCents)
 				+ L" / " + format_cents_w(g.targetCents)
-				+ L" (" + std::to_wstring(static_cast<int>(ev.progressPct)) + L"%) — " + status;
+				+ L" (" + std::to_wstring(static_cast<int>(ev.progressPct)) + L"%) - " + status;
 			if (ev.projectedDate && ev.projectedDate->ok()) {
 				line += L", projected " + format_date_w(*ev.projectedDate);
 			}
@@ -3080,7 +3184,7 @@ namespace {
 
 	// ---------- Auxiliary modal dialogs (Split / Set Category) ----------
 
-	enum class AuxDlgMode { Split, SetCategory };
+	enum class AuxDlgMode { Split, SetCategory, SetAccount };
 
 	struct AuxDlgState {
 		AuxDlgMode mode{};
@@ -3089,6 +3193,8 @@ namespace {
 		std::vector<Expense> splitResult{};
 		std::size_t selCount{};
 		int catResult{ -1 };
+		std::wstring strResult{};
+		std::vector<std::wstring> acctNames{};
 		HWND combos[4]{};
 		HWND edits[4]{};
 		HWND statusLbl{};
@@ -3112,6 +3218,13 @@ namespace {
 	// Footer split: total teralokasi vs sisa yang harus pas dengan nominal asli.
 	void aux_dlg_update_sum(AuxDlgState& st) {
 		if (!st.sumLbl) return;
+		if (st.mode == AuxDlgMode::SetAccount) {
+			std::wstring t = L"New account: " + get_window_text_w(st.combos[0]);
+			const auto b = t.find_first_not_of(L" \t");
+			if (b != std::wstring::npos) t.erase(0, b);
+			SetWindowTextW(st.sumLbl, t.c_str());
+			return;
+		}
 		if (st.mode == AuxDlgMode::SetCategory) {
 			const int sel = static_cast<int>(SendMessageW(st.combos[0], CB_GETCURSEL, 0, 0));
 			std::wstring t = L"New category: ";
@@ -3140,6 +3253,15 @@ namespace {
 			const int sel = static_cast<int>(SendMessageW(st.combos[0], CB_GETCURSEL, 0, 0));
 			if (sel < 0) { aux_dlg_set_status(st, L"Pick a category."); return; }
 			st.catResult = sel;
+			DestroyWindow(dlg);
+			return;
+		}
+		if (st.mode == AuxDlgMode::SetAccount) {
+			std::wstring t = get_window_text_w(st.combos[0]);
+			const auto b = t.find_first_not_of(L" \t");
+			if (b == std::wstring::npos) { aux_dlg_set_status(st, L"Enter an account name."); return; }
+			t = t.substr(b, t.find_last_not_of(L" \t") - b + 1);
+			st.strResult = t;
 			DestroyWindow(dlg);
 			return;
 		}
@@ -3206,6 +3328,7 @@ namespace {
 				DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
 				CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 			const bool split = (st->mode == AuxDlgMode::Split);
+			const bool setAcc = (st->mode == AuxDlgMode::SetAccount);
 			const int rows = split ? 4 : 1;
 
 			auto mk_static = [&](const wchar_t* text, int x, int y, int w, int h,
@@ -3217,7 +3340,7 @@ namespace {
 			};
 
 			// Header: judul bold + deskripsi + baris info transaksi.
-			mk_static(split ? L"Split transaction" : L"Set category",
+			mk_static(split ? L"Split transaction" : (setAcc ? L"Set account" : L"Set category"),
 				14, 12, 540, 22, SS_LEFT, st->fontBold);
 			int y = 38;
 			if (split) {
@@ -3238,8 +3361,9 @@ namespace {
 			}
 			else {
 				wchar_t sub[96]{};
-				swprintf_s(sub, L"Apply to %zu selected row(s)", st->selCount);
-				mk_static(sub, 14, y, 440, 20, SS_ENDELLIPSIS);
+				swprintf_s(sub, setAcc ? L"Apply to %zu selected row(s) - pick or type an account"
+					: L"Apply to %zu selected row(s)", st->selCount);
+				mk_static(sub, 14, y, 540, 20, SS_ENDELLIPSIS);
 				y += 30;
 			}
 
@@ -3256,14 +3380,24 @@ namespace {
 				}
 				const int cbX = split ? 40 : 16;
 				const int cbW = split ? 270 : 430;
-				HWND cb = CreateWindowExW(0, L"COMBOBOX", nullptr,
-					WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+				const DWORD cbStyle = setAcc
+					? (WS_CHILD | WS_VISIBLE | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP)
+					: (WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP);
+				HWND cb = CreateWindowExW(0, L"COMBOBOX", nullptr, cbStyle,
 					cbX, y, cbW, 200, dlg,
 					reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_COMBO_BASE + i)), st->hInst, nullptr);
-				for (int c = 0; c < catCount; ++c) {
-					SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(cats[c]));
+				if (setAcc) {
+					for (const auto& n : st->acctNames) {
+						SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(n.c_str()));
+					}
+					SendMessageW(cb, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"type or pick account..."));
 				}
-				SendMessageW(cb, CB_SETCURSEL, 0, 0);
+				else {
+					for (int c = 0; c < catCount; ++c) {
+						SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(cats[c]));
+					}
+					SendMessageW(cb, CB_SETCURSEL, 0, 0);
+				}
 				SendMessageW(cb, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
 				st->combos[i] = cb;
 
@@ -3306,6 +3440,11 @@ namespace {
 				return 0;
 			}
 			if (st && code == CBN_SELCHANGE && st->mode == AuxDlgMode::SetCategory) {
+				aux_dlg_update_sum(*st);
+				return 0;
+			}
+			if (st && (code == CBN_SELCHANGE || code == CBN_EDITUPDATE)
+				&& st->mode == AuxDlgMode::SetAccount) {
 				aux_dlg_update_sum(*st);
 				return 0;
 			}
@@ -3401,6 +3540,30 @@ namespace {
 		EnableWindow(parent, TRUE);
 		SetFocus(parent);
 		return st.catResult;
+	}
+
+	// Dialog bulk "Set Account": combo editable berisi nama akun yang sudah ada,
+	// user boleh mengetik nama baru.
+	std::optional<std::wstring> show_setaccount_dialog(
+		HWND parent, const std::vector<std::wstring>& names, std::size_t selCount) {
+		HINSTANCE hInst = GetModuleHandleW(nullptr);
+		if (!ensure_aux_dlg_class(hInst)) return std::nullopt;
+		AuxDlgState st{};
+		st.mode = AuxDlgMode::SetAccount;
+		st.selCount = selCount;
+		st.acctNames = names;
+		st.hInst = hInst;
+		HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"SenMoneyAuxDlg",
+			L"Set account", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+			CW_USEDEFAULT, CW_USEDEFAULT, 480, 210, parent, nullptr, hInst, &st);
+		if (!dlg) return std::nullopt;
+		EnableWindow(parent, FALSE);
+		center_on_parent(dlg, parent, 480, 210);
+		run_modal_dlg(dlg);
+		EnableWindow(parent, TRUE);
+		SetFocus(parent);
+		if (!st.strResult.empty()) return st.strResult;
+		return std::nullopt;
 	}
 
 	void update_chart_tooltip(HWND hWnd, AppRuntime& app, POINT ptClient) {
@@ -3577,6 +3740,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		load_fx_rates(*app);
 		load_accounts_csv(*app);
 		load_goals_csv(*app);
+		sync_accounts_from_transactions(*app);
 		app->lastCsvMtime = read_mtime(app->controller->csvPath());
 		app->lastSavedSnapshot = take_snapshot(*app->controller);
 		app->dirty = false;
@@ -3814,6 +3978,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.edtAccCcy = make_ctl(hWnd, L"EDIT", L"IDR", editStyle, ID_EDT_ACC_CCY, hInst);
 		SendMessageW(ui.edtAccCcy, EM_SETLIMITTEXT, 8, 0);
 		ui.btnAccAdd = make_ctl(hWnd, L"BUTTON", L"Add/Update", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_ACC_ADD, hInst);
+		ui.btnAccEdit = make_ctl(hWnd, L"BUTTON", L"Edit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_ACC_EDIT, hInst);
 		ui.btnAccDel = make_ctl(hWnd, L"BUTTON", L"Delete", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_ACC_DEL, hInst);
 
 		// Tab 6: Planning
@@ -3841,8 +4006,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.edtGoalDeadline = make_ctl(hWnd, L"EDIT", L"", editStyle, ID_EDT_GOAL_DEADLINE, hInst);
 		SendMessageW(ui.edtGoalDeadline, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"YYYY-MM-DD"));
 		ui.btnGoalAdd = make_ctl(hWnd, L"BUTTON", L"Add/Update", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_GOAL_ADD, hInst);
+		ui.btnGoalEdit = make_ctl(hWnd, L"BUTTON", L"Edit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_GOAL_EDIT, hInst);
 		ui.btnGoalDel = make_ctl(hWnd, L"BUTTON", L"Delete", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_GOAL_DEL, hInst);
-		ui.lblCfHdr = make_ctl(hWnd, L"STATIC", L"Cash-Flow Forecast — 6 months (all data, IDR)", WS_CHILD | WS_VISIBLE, 0, hInst);
+		ui.lblCfHdr = make_ctl(hWnd, L"STATIC", L"Cash-Flow Forecast - 6 months (all data, IDR)", WS_CHILD | WS_VISIBLE, 0, hInst);
 		ui.listCashflow = make_ctl(hWnd, WC_LISTVIEWW, L"", lvStyle, ID_LV_CASHFLOW, hInst);
 		ListView_SetExtendedListViewStyle(ui.listCashflow, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 		{
@@ -3978,8 +4144,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				const int selRow = ListView_GetNextItem(app->ui.listExpenses, -1, LVNI_SELECTED);
 				if (selRow >= 0 && static_cast<std::size_t>(selRow) < app->visibleIndices.size()) {
 					begin_edit_row(*app, app->visibleIndices[static_cast<std::size_t>(selRow)]);
-					set_status(*app, L"Editing row — Enter/Update to save, Cancel to abort.");
+					set_status(*app, L"Editing row - Enter/Update to save, Cancel to abort.");
 				}
+			}
+		}
+		if (hdr->idFrom == ID_LV_GOALS && hdr->code == NM_DBLCLK) {
+			const int selRow = ListView_GetNextItem(app->ui.listGoals, -1, LVNI_SELECTED);
+			if (selRow >= 0 && static_cast<std::size_t>(selRow) < app->goals.size()) {
+				load_goal_into_form(*app, static_cast<std::size_t>(selRow));
+			}
+		}
+		if (hdr->idFrom == ID_LV_ACCOUNTS && hdr->code == NM_DBLCLK) {
+			const int selRow = ListView_GetNextItem(app->ui.listAccounts, -1, LVNI_SELECTED);
+			if (selRow >= 0 && static_cast<std::size_t>(selRow) < app->accounts.size()) {
+				load_account_into_form(*app, static_cast<std::size_t>(selRow));
 			}
 		}
 		return 0;
@@ -4000,7 +4178,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			HMENU m = CreatePopupMenu();
 			AppendMenuW(m, MF_STRING, IDM_CTX_EDIT, L"Edit\tEnter");
 			AppendMenuW(m, MF_STRING, IDM_CTX_DUP, L"Duplicate");
-			AppendMenuW(m, MF_STRING, IDM_CTX_SETCAT, L"Set Category…");
+			AppendMenuW(m, MF_STRING, IDM_CTX_SETCAT, L"Set Category...");
+			AppendMenuW(m, MF_STRING, IDM_CTX_SETACC, L"Set Account...");
 			AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 			AppendMenuW(m, MF_STRING, IDM_CTX_DEL, L"Delete\tDel");
 			const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, ptScreen.x, ptScreen.y, 0, hWnd, nullptr);
@@ -4213,11 +4392,47 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				}
 				return 0;
 			}
+			if (wmId == IDM_CTX_SETACC) {
+				const auto idxs = selected_real_indices(*app);
+				if (idxs.empty()) return 0;
+				// Kumpulkan nama akun unik dari accounts.csv + field account transaksi.
+				std::vector<std::wstring> names;
+				auto pushName = [&](const std::string& u8) {
+					std::wstring w = utf8_to_wide(u8);
+					const auto b = w.find_first_not_of(L" \t");
+					if (b == std::wstring::npos) return;
+					w = w.substr(b, w.find_last_not_of(L" \t") - b + 1);
+					if (std::find(names.begin(), names.end(), w) == names.end()) names.push_back(w);
+				};
+				for (const auto& a : app->accounts) pushName(a.name);
+				for (const auto& e : app->controller->items()) pushName(e.account);
+				std::sort(names.begin(), names.end(),
+					[](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+				auto res = show_setaccount_dialog(hWnd, names, idxs.size());
+				if (!res) return 0;
+				const std::string accU8 = wide_to_utf8(*res);
+				push_undo_snapshot(*app);
+				std::size_t changed = 0;
+				for (const auto idx : idxs) {
+					Expense e = app->controller->items()[idx];
+					e.account = accU8;
+					if (app->controller->updateAt(idx, std::move(e))) ++changed;
+				}
+				if (changed > 0) {
+					app->dirty = true; app->editingIndex.reset();
+					sync_accounts_from_transactions(*app);
+					append_audit_log(app->controller->csvPath(), "SETACC",
+						accU8 + " rows=" + std::to_string(changed));
+					sync_month_combo(*app); rebuild_workbench(*app);
+					set_status(*app, L"Account updated on selected rows.");
+				}
+				return 0;
+			}
 			if (wmId == IDM_CTX_EDIT) {
 				const int selRow = ListView_GetNextItem(app->ui.listExpenses, -1, LVNI_SELECTED);
 				if (selRow >= 0 && static_cast<std::size_t>(selRow) < app->visibleIndices.size()) {
 					begin_edit_row(*app, app->visibleIndices[static_cast<std::size_t>(selRow)]);
-					set_status(*app, L"Editing row — Enter/Update to save, Cancel to abort.");
+					set_status(*app, L"Editing row - Enter/Update to save, Cancel to abort.");
 				}
 				return 0;
 			}
@@ -4320,7 +4535,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				sync_month_combo(*app);
 				rebuild_workbench(*app);
 				append_audit_log(app->controller->csvPath(), "RESET", "all data cleared");
-				set_status(*app, L"All data reset — expenses.csv backed up to .bak.");
+				set_status(*app, L"All data reset - expenses.csv backed up to .bak.");
 				return 0;
 			}
 			if (wmId == ID_BTN_RELOAD) {
@@ -4332,6 +4547,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				load_fx_rates(*app);
 				load_accounts_csv(*app);
 				load_goals_csv(*app);
+				sync_accounts_from_transactions(*app);
 				++app->auxRevision;
 				app->lastCsvMtime = read_mtime(app->controller->csvPath());
 				app->lastSavedSnapshot = take_snapshot(*app->controller);
@@ -4363,6 +4579,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				}
 				else {
 					app->dirty = true;
+					sync_accounts_from_transactions(*app);
 					append_audit_log(app->controller->csvPath(), "IMPORT", "rows=" + std::to_string(n));
 					sync_month_combo(*app); rebuild_workbench(*app);
 					wchar_t msg[96]{};
@@ -4415,9 +4632,19 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					MessageBoxW(hWnd, L"Account name is empty.", L"Sen-Money", MB_OK | MB_ICONWARNING);
 					return 0;
 				}
-				const std::wstring oW = get_window_text_w(app->ui.edtAccOpen);
-				const double ov = std::wcstod(oW.c_str(), nullptr);
-				if (!std::isfinite(ov)) {
+				// Opening balance boleh negatif (overdraft) — parse_amount_user
+				// tidak menerima tanda minus, jadi tangani manual.
+				std::wstring oW = get_window_text_w(app->ui.edtAccOpen);
+				const auto ot = oW.find_first_not_of(L" \t");
+				if (ot != std::wstring::npos) oW = oW.substr(ot, oW.find_last_not_of(L" \t") - ot + 1);
+				double ov = 0.0;
+				bool oOk = false;
+				if (!oW.empty() && (oW.front() == L'-' || oW.front() == L'+')) {
+					const double mag = parse_amount_user(std::wstring_view(oW).substr(1)).value_or(-1.0);
+					if (mag >= 0.0) { ov = (oW.front() == L'-') ? -mag : mag; oOk = true; }
+				}
+				else if (const auto pv = parse_amount_user(oW)) { ov = *pv; oOk = true; }
+				if (!oOk || !std::isfinite(ov)) {
 					MessageBoxW(hWnd, L"Invalid opening balance.", L"Sen-Money", MB_OK | MB_ICONWARNING);
 					return 0;
 				}
@@ -4426,6 +4653,25 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				if (cW.empty()) cW = L"IDR";
 				std::string nameU = wide_to_utf8(name);
 				std::string ccyU = wide_to_utf8(cW);
+
+				// Mode edit: update akun yang sedang dimuat (rename aman).
+				if (app->editingAccount && *app->editingAccount < app->accounts.size()) {
+					auto& a = app->accounts[*app->editingAccount];
+					// Baris nama kosong = bucket "Unassigned" — nama tidak bisa
+					// diganti ("(Unassigned)" di form diabaikan).
+					if (a.name.find_first_not_of(" \t") != std::string::npos) a.name = nameU;
+					a.openingCents = double_to_cents(ov);
+					a.currency = ccyU;
+					app->editingAccount.reset();
+					save_accounts_csv(*app);
+					++app->auxRevision;
+					SetWindowTextW(app->ui.edtAccName, L"");
+					rebuild_workbench(*app);
+					set_status(*app, L"Account updated.");
+					return 0;
+				}
+				app->editingAccount.reset();
+
 				bool found = false;
 				for (auto& a : app->accounts) {
 					if (_stricmp(a.name.c_str(), nameU.c_str()) == 0) {
@@ -4444,13 +4690,35 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				rebuild_workbench(*app);
 				return 0;
 			}
+			if (wmId == ID_BTN_ACC_EDIT) {
+				const int row = ListView_GetNextItem(app->ui.listAccounts, -1, LVNI_SELECTED);
+				if (row < 0) {
+					MessageBoxW(hWnd, L"Select an account row first.", L"Sen-Money", MB_OK | MB_ICONINFORMATION);
+					return 0;
+				}
+				std::size_t idx = static_cast<std::size_t>(row);
+				// Baris "Unassigned" terakhir: kalau config-nya belum ada
+				// (belum ada akun bernama kosong), buat dulu agar bisa diedit.
+				if (idx >= app->accounts.size()) {
+					app->accounts.push_back(Account{});
+					save_accounts_csv(*app);
+				}
+				load_account_into_form(*app, idx);
+				return 0;
+			}
 			if (wmId == ID_BTN_ACC_DEL) {
 				const int row = ListView_GetNextItem(app->ui.listAccounts, -1, LVNI_SELECTED);
-				if (row < 0 || row >= static_cast<int>(app->accounts.size())) {
-					MessageBoxW(hWnd, L"Select an account row first ('Unassigned' rows cannot be deleted).", L"Sen-Money", MB_OK | MB_ICONINFORMATION);
+				if (row < 0 || row >= static_cast<int>(app->accounts.size())
+					|| app->accounts[static_cast<std::size_t>(row)].name.find_first_not_of(" \t") == std::string::npos) {
+					MessageBoxW(hWnd, L"Select a real account row first ('Unassigned' cannot be deleted).", L"Sen-Money", MB_OK | MB_ICONINFORMATION);
 					return 0;
 				}
 				app->accounts.erase(app->accounts.begin() + row);
+				// Jaga index editingAccount tetap menunjuk akun yang sama.
+				if (app->editingAccount) {
+					if (*app->editingAccount == static_cast<std::size_t>(row)) app->editingAccount.reset();
+					else if (*app->editingAccount > static_cast<std::size_t>(row)) --(*app->editingAccount);
+				}
 				save_accounts_csv(*app);
 				++app->auxRevision;
 				rebuild_workbench(*app);
@@ -4464,24 +4732,45 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					MessageBoxW(hWnd, L"Goal name is empty.", L"Sen-Money", MB_OK | MB_ICONWARNING);
 					return 0;
 				}
-				const std::wstring tW = get_window_text_w(app->ui.edtGoalTarget);
-				const double tv = std::wcstod(tW.c_str(), nullptr);
-				if (!std::isfinite(tv) || tv <= 0) {
+				const auto tv = parse_amount_user(get_window_text_w(app->ui.edtGoalTarget));
+				if (!tv || *tv <= 0.0) {
 					MessageBoxW(hWnd, L"Target must be a number > 0 (IDR).", L"Sen-Money", MB_OK | MB_ICONWARNING);
 					return 0;
 				}
 				const std::wstring sW = get_window_text_w(app->ui.edtGoalSaved);
-				const double sv = sW.empty() ? 0.0 : std::wcstod(sW.c_str(), nullptr);
-				if (!std::isfinite(sv) || sv < 0) {
-					MessageBoxW(hWnd, L"Invalid saved amount.", L"Sen-Money", MB_OK | MB_ICONWARNING);
-					return 0;
+				double sv = 0.0;
+				if (!sW.empty()) {
+					const auto pv = parse_amount_user(sW);
+					if (!pv || *pv < 0.0) {
+						MessageBoxW(hWnd, L"Invalid saved amount.", L"Sen-Money", MB_OK | MB_ICONWARNING);
+						return 0;
+					}
+					sv = *pv;
 				}
 				const auto dl = parse_date_w(get_window_text_w(app->ui.edtGoalDeadline));
 				std::string nameU = wide_to_utf8(name);
+
+				// Mode edit: update goal yang sedang dimuat di form (rename aman).
+				if (app->editingGoal && *app->editingGoal < app->goals.size()) {
+					auto& g = app->goals[*app->editingGoal];
+					g.name = nameU;
+					g.targetCents = double_to_cents(*tv);
+					g.savedCents = double_to_cents(sv);
+					g.deadline = dl.value_or(std::chrono::year_month_day{});
+					app->editingGoal.reset();
+					save_goals_csv(*app);
+					++app->auxRevision;
+					SetWindowTextW(app->ui.edtGoalName, L"");
+					rebuild_workbench(*app);
+					set_status(*app, L"Goal updated.");
+					return 0;
+				}
+				app->editingGoal.reset();
+
 				bool found = false;
 				for (auto& g : app->goals) {
 					if (_stricmp(g.name.c_str(), nameU.c_str()) == 0) {
-						g.targetCents = double_to_cents(tv);
+						g.targetCents = double_to_cents(*tv);
 						g.savedCents = double_to_cents(sv);
 						g.deadline = dl.value_or(std::chrono::year_month_day{});
 						found = true;
@@ -4491,7 +4780,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				if (!found) {
 					SavingsGoal g{};
 					g.name = nameU;
-					g.targetCents = double_to_cents(tv);
+					g.targetCents = double_to_cents(*tv);
 					g.savedCents = double_to_cents(sv);
 					if (dl) g.deadline = *dl;
 					app->goals.push_back(std::move(g));
@@ -4502,6 +4791,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				rebuild_workbench(*app);
 				return 0;
 			}
+			if (wmId == ID_BTN_GOAL_EDIT) {
+				const int row = ListView_GetNextItem(app->ui.listGoals, -1, LVNI_SELECTED);
+				if (row < 0 || row >= static_cast<int>(app->goals.size())) {
+					MessageBoxW(hWnd, L"Select a goal row first.", L"Sen-Money", MB_OK | MB_ICONINFORMATION);
+					return 0;
+				}
+				load_goal_into_form(*app, static_cast<std::size_t>(row));
+				return 0;
+			}
 			if (wmId == ID_BTN_GOAL_DEL) {
 				const int row = ListView_GetNextItem(app->ui.listGoals, -1, LVNI_SELECTED);
 				if (row < 0 || row >= static_cast<int>(app->goals.size())) {
@@ -4509,6 +4807,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					return 0;
 				}
 				app->goals.erase(app->goals.begin() + row);
+				// Jaga index editingGoal tetap menunjuk goal yang sama.
+				if (app->editingGoal) {
+					if (*app->editingGoal == static_cast<std::size_t>(row)) app->editingGoal.reset();
+					else if (*app->editingGoal > static_cast<std::size_t>(row)) --(*app->editingGoal);
+				}
 				save_goals_csv(*app);
 				++app->auxRevision;
 				rebuild_workbench(*app);
