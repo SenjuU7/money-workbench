@@ -296,6 +296,21 @@ bool AppController::removeAt(std::size_t index) noexcept {
 	return true;
 }
 
+bool AppController::replaceAt(std::size_t index, std::vector<Expense> replacements) {
+	if (index >= items_.size() || replacements.empty()) {
+		return false;
+	}
+	for (const auto& e : replacements) {
+		if (!e.date.ok() || e.amountCents <= 0) return false;
+		if (e.kind == EntryKind::Expense && !category_is_valid(e.ec)) return false;
+	}
+	auto it = items_.begin() + static_cast<std::ptrdiff_t>(index);
+	items_.erase(it);
+	items_.insert(it, std::make_move_iterator(replacements.begin()), std::make_move_iterator(replacements.end()));
+	++revision_;
+	return true;
+}
+
 void AppController::clearItems() noexcept {
 	items_.clear();
 	++revision_;

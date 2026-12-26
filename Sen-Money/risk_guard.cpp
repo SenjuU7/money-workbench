@@ -120,7 +120,8 @@ std::vector<RecurringRule> detect_recurring(std::span<const Expense> items) {
 			.merchant = (bar == std::string::npos) ? key : key.substr(bar + 1),
 			.avgAmountCents = avgAmt,
 			.avgIntervalDays = avgInterval,
-			.occurrences = list.size()
+			.occurrences = list.size(),
+			.lastDay = list.back().day
 			});
 	}
 	return rules;

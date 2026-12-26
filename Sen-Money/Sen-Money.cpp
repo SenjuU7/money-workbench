@@ -11,6 +11,8 @@
 #include <commdlg.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdarg>
+#include <map>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -95,6 +97,8 @@ namespace {
 	constexpr int ID_PNL_INSIGHTS = 1042;
 	constexpr int ID_BTN_IMPORT = 1043;
 	constexpr int ID_BTN_RESET = 1061;
+	constexpr int ID_BTN_SPLIT = 1062;
+	constexpr int ID_BTN_PDF = 1063;
 	constexpr int ID_EDT_DATE_FROM = 1044;
 	constexpr int ID_EDT_DATE_TO = 1045;
 	constexpr int ID_PNL_NETWORTH = 1046;
@@ -116,6 +120,7 @@ namespace {
 	constexpr int IDM_CTX_EDIT = 2001;
 	constexpr int IDM_CTX_DUP = 2002;
 	constexpr int IDM_CTX_DEL = 2003;
+	constexpr int IDM_CTX_SETCAT = 2004;
 
 	struct Theme {
 		COLORREF bgApp{ RGB(241, 245, 249) };
@@ -178,6 +183,8 @@ namespace {
 		HWND btnExport{};
 		HWND btnImport{};
 		HWND btnReset{};
+		HWND btnSplit{};
+		HWND btnPdf{};
 
 		// Tab 0: Ledger & Chart
 		HWND listExpenses{};
@@ -1226,6 +1233,20 @@ namespace {
 			ListView_SetItemText(app.ui.listRecurring, row, 3, ivBuf);
 			std::wstring cntW = std::to_wstring(r.occurrences);
 			ListView_SetItemText(app.ui.listRecurring, row, 4, cntW.data());
+			if (r.lastDay != std::chrono::sys_days{}) {
+				const auto lastYmd = std::chrono::year_month_day{ r.lastDay };
+				std::wstring lastW = format_date_w(lastYmd);
+				ListView_SetItemText(app.ui.listRecurring, row, 5, lastW.data());
+				const auto step = std::chrono::days{ static_cast<int>(static_cast<double>(std::max(1, static_cast<int>(std::lround(r.avgIntervalDays))))) };
+				// Majukan sampai >= today agar konsisten dengan ringkasan upcoming.
+				const auto todaySd = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
+				auto due = r.lastDay;
+				std::size_t guard = 0;
+				while (due < todaySd && guard++ < 600) due += step;
+				const auto nextYmd = std::chrono::year_month_day{ due };
+				std::wstring nextW = format_date_w(nextYmd);
+				ListView_SetItemText(app.ui.listRecurring, row, 6, nextW.data());
+			}
 		}
 		SendMessageW(app.ui.listRecurring, WM_SETREDRAW, TRUE, 0);
 		InvalidateRect(app.ui.listRecurring, nullptr, TRUE);
@@ -1409,6 +1430,28 @@ namespace {
 		const int topY = 44;
 		const int avail = static_cast<int>(rc.bottom) - topY - 16;
 		return std::max(38, avail / static_cast<int>(std::size(kCategories)));
+	}
+
+	// Proyeksikan next-due per rule: majukan dari lastDay sampai >= today,
+	// lalu cek apakah jatuh tempo dalam N hari ke depan.
+	std::pair<std::int64_t, std::size_t> upcoming_recurring_30d(
+		std::span<const RecurringRule> rules, int horizonDays = 30) {
+		const auto today = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
+		const auto horizon = today + std::chrono::days{ horizonDays };
+		std::int64_t total = 0;
+		std::size_t n = 0;
+		for (const auto& r : rules) {
+			if (r.avgIntervalDays <= 0.0) continue;
+			const auto step = std::chrono::days{ static_cast<int>(static_cast<double>(std::max(1, static_cast<int>(std::lround(r.avgIntervalDays))))) };
+			auto due = r.lastDay;
+			std::size_t guard = 0;
+			while (due < today && guard++ < 600) due += step;
+			if (due <= horizon) {
+				total += r.avgAmountCents;
+				++n;
+			}
+		}
+		return { total, n };
 	}
 
 	void draw_kpi_cards(HWND hPanel, HDC hdc, const AppRuntime& app) {
@@ -2261,6 +2304,16 @@ namespace {
 				format_cents_w(static_cast<std::int64_t>(std::llround(app.snapshot.meanSpendCi.hi))).c_str());
 			SetTextColor(mem, app.ui.theme.textMuted);
 			TextOutW(mem, 14, y, ciTxt, static_cast<int>(wcslen(ciTxt)));
+			y += 20;
+
+			const auto upcoming = upcoming_recurring_30d(app.snapshot.recurring, 30);
+			if (upcoming.second > 0) {
+				wchar_t upTxt[256]{};
+				swprintf_s(upTxt, L"Upcoming bills (30d): %s across %zu rules",
+					format_cents_w(upcoming.first).c_str(), upcoming.second);
+				SetTextColor(mem, app.ui.theme.textMain);
+				TextOutW(mem, 14, y, upTxt, static_cast<int>(wcslen(upTxt)));
+			}
 		}
 
 		SelectObject(mem, oldPen);
@@ -2348,9 +2401,9 @@ namespace {
 
 		// Row B2: keterangan + tombol primer
 		const int rowB2Y = rowBCtlY + ctlH + 8;
-		const int pbw = 62;
+		const int pbw = 58;
 		const int pgap = 6;
-		const int primaryCount = 4;
+		const int primaryCount = 5;
 		const int primaryClusterW = primaryCount * pbw + (primaryCount - 1) * pgap;
 		SetWindowPos(app.ui.lblDesc, nullptr, pad, rowB2Y + 5, 74, 16, SWP_NOZORDER);
 		const int descW = std::max(120, w - pad - 80 - pad - primaryClusterW - 10);
@@ -2359,7 +2412,7 @@ namespace {
 		int bx = w - pad - primaryClusterW;
 		HWND primaryBtns[primaryCount]{
 			app.ui.btnAdd, app.ui.btnUpdate,
-			app.ui.btnCancel, app.ui.btnDelete
+			app.ui.btnCancel, app.ui.btnDelete, app.ui.btnSplit
 		};
 		for (int i = 0; i < primaryCount; ++i) {
 			SetWindowPos(primaryBtns[i], nullptr, bx + i * (pbw + pgap), rowB2Y, pbw, ctlH, SWP_NOZORDER);
@@ -2367,13 +2420,13 @@ namespace {
 
 		// Row B3: toolbar sekunder
 		const int rowB3Y = rowB2Y + ctlH + 6;
-		const int sbw = 64;
+		const int sbw = 58;
 		const int sgap = 6;
-		const int secondaryCount = 7;
+		const int secondaryCount = 8;
 		HWND secondaryBtns[secondaryCount]{
 			app.ui.btnUndo, app.ui.btnRedo,
 			app.ui.btnSave, app.ui.btnReload,
-			app.ui.btnExport, app.ui.btnImport, app.ui.btnReset
+			app.ui.btnExport, app.ui.btnImport, app.ui.btnReset, app.ui.btnPdf
 		};
 		for (int i = 0; i < secondaryCount; ++i) {
 			SetWindowPos(secondaryBtns[i], nullptr, pad + i * (sbw + sgap), rowB3Y, sbw, ctlH, SWP_NOZORDER);
@@ -2614,6 +2667,253 @@ namespace {
 		return static_cast<bool>(out);
 	}
 
+	// ---------- Minimal PDF report writer (no external deps) ----------
+
+	struct PdfLine {
+		std::string text;
+		int font{};   // 1 = Helvetica, 2 = Helvetica-Bold
+		float size{ 10.f };
+	};
+
+	std::string pdf_escape(const std::string& s) {
+		std::string out;
+		out.reserve(s.size() + 8);
+		for (char c : s) {
+			if (c == '(' || c == ')' || c == '\\') out.push_back('\\');
+			out.push_back((c >= 32 && c < 127) ? c : '?');
+		}
+		return out;
+	}
+
+	std::string pdf_wide_to_ascii(const std::wstring& ws) {
+		std::string out;
+		out.reserve(ws.size());
+		for (wchar_t ch : ws) {
+			switch (ch) {
+			case 0x2013: case 0x2014: out.push_back('-'); break;   // en/em dash
+			case 0x2018: case 0x2019: out.push_back('\''); break;  // curly quotes
+			case 0x201C: case 0x201D: out.push_back('"'); break;
+			case 0x2026: out += "..."; break;
+			default: out.push_back((ch >= 32 && ch < 127) ? static_cast<char>(ch) : '?');
+			}
+		}
+		return out;
+	}
+
+	void pdf_add_line(std::vector<PdfLine>& lines, const std::wstring& text, int font = 1, float size = 10.f) {
+		lines.push_back({ pdf_wide_to_ascii(text), font, size });
+	}
+
+	void pdf_addf(std::vector<PdfLine>& lines, const wchar_t* fmt, ...) {
+		wchar_t buf[512]{};
+		va_list ap;
+		va_start(ap, fmt);
+		_vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, ap);
+		va_end(ap);
+		pdf_add_line(lines, buf);
+	}
+
+	std::string pdf_content_stream(const std::vector<PdfLine>& page, float& y) {
+		std::string s;
+		s.reserve(page.size() * 80);
+		y = 760.f;
+		for (const auto& ln : page) {
+			char head[64]{};
+			std::snprintf(head, sizeof(head), "BT /F%d %.1f Tf 50 %.1f Td (%s) Tj ET\n",
+				ln.font, static_cast<double>(ln.size), static_cast<double>(y), pdf_escape(ln.text).c_str());
+			s += head;
+			y -= (ln.size > 12.f ? 22.f : 14.f);
+		}
+		return s;
+	}
+
+	bool export_report_pdf(HWND hWnd, AppRuntime& app) {
+		if (!app.controller) return false;
+		wchar_t fileBuf[MAX_PATH]{ L"sen-money-report.pdf" };
+		OPENFILENAMEW ofn{};
+		ofn.lStructSize = sizeof(ofn);
+		ofn.hwndOwner = hWnd;
+		ofn.lpstrFilter = L"PDF Report (*.pdf)\0*.pdf\0";
+		ofn.lpstrFile = fileBuf;
+		ofn.nMaxFile = MAX_PATH;
+		ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+		ofn.lpstrDefExt = L"pdf";
+		if (!GetSaveFileNameW(&ofn)) return false;
+
+		const auto items = app.controller->items();
+		const auto idr = idr_items(app);
+
+		std::vector<PdfLine> lines;
+		pdf_add_line(lines, L"Sen-Money Report", 2, 18.f);
+		{
+			const auto now = std::chrono::system_clock::now();
+			const auto t = std::chrono::system_clock::to_time_t(now);
+			std::tm tmv{};
+			localtime_s(&tmv, &t);
+			wchar_t dbuf[32]{};
+			swprintf_s(dbuf, L"Generated: %04d-%02d-%02d %02d:%02d",
+				tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min);
+			pdf_add_line(lines, dbuf);
+		}
+		pdf_add_line(lines, L"");
+
+		// Scope
+		pdf_add_line(lines, L"Scope", 2, 12.f);
+		{
+			std::wstring sc = L"Transactions: " + std::to_wstring(items.size());
+			if (app.filterSel > 0 && app.filterSel <= static_cast<int>(std::size(kCategories))) {
+				sc += L" | Category: " + std::wstring(kCategories[app.filterSel - 1]);
+			}
+			if (app.monthSel > 0 && app.monthSel <= static_cast<int>(app.monthBuckets.size())) {
+				const auto& mb = app.monthBuckets[static_cast<std::size_t>(app.monthSel - 1)];
+				wchar_t mbuf[24]{};
+				swprintf_s(mbuf, L"%04d-%02u", mb.year, mb.month);
+				sc += L" | Month: " + std::wstring(mbuf);
+			}
+			if (app.dateFrom) sc += L" | From: " + format_date_w(*app.dateFrom);
+			if (app.dateTo) sc += L" | To: " + format_date_w(*app.dateTo);
+			if (!app.searchQuery.empty()) sc += L" | Search: " + app.searchQuery;
+			pdf_add_line(lines, sc);
+		}
+		pdf_add_line(lines, L"");
+
+		// KPI summary (IDR)
+		std::int64_t expC = 0, incC = 0;
+		std::int64_t catCents[7]{};
+		std::map<std::pair<int, unsigned>, std::pair<std::int64_t, std::int64_t>> monthly; // (y,m) -> (inc,exp)
+		for (const auto& e : idr) {
+			const std::int64_t bc = e.amountCents;
+			if (is_income(e)) {
+				incC += bc;
+				if (e.date.ok()) monthly[{ static_cast<int>(e.date.year()), static_cast<unsigned>(e.date.month()) }].first += bc;
+			}
+			else {
+				expC += bc;
+				catCents[static_cast<std::size_t>(e.ec)] += bc;
+				if (e.date.ok()) monthly[{ static_cast<int>(e.date.year()), static_cast<unsigned>(e.date.month()) }].second += bc;
+			}
+		}
+		const std::int64_t netC = incC - expC;
+		const double savRate = (incC > 0) ? (static_cast<double>(netC) / static_cast<double>(incC) * 100.0) : 0.0;
+
+		pdf_add_line(lines, L"Summary (IDR)", 2, 12.f);
+		pdf_addf(lines, L"Expenses: %s", format_cents_w(expC).c_str());
+		pdf_addf(lines, L"Income: %s", format_cents_w(incC).c_str());
+		pdf_addf(lines, L"Net Savings: %s", format_cents_w(netC).c_str());
+		pdf_addf(lines, L"Savings Rate: %.1f%%", savRate);
+		pdf_addf(lines, L"Filtered Net: %s", format_cents_w(app.filteredIncomeCents - app.filteredTotalCents).c_str());
+		pdf_add_line(lines, L"");
+
+		pdf_add_line(lines, L"Expense by Category", 2, 12.f);
+		for (std::size_t i = 0; i < std::size(kCategories); ++i) {
+			if (catCents[i] == 0) continue;
+			const double pct = (expC > 0) ? (static_cast<double>(catCents[i]) / static_cast<double>(expC) * 100.0) : 0.0;
+			pdf_addf(lines, L"%s: %s (%.1f%%)", kCategories[i], format_cents_w(catCents[i]).c_str(), pct);
+		}
+		pdf_add_line(lines, L"");
+
+		if (!monthly.empty()) {
+			pdf_add_line(lines, L"Monthly Totals (IDR)", 2, 12.f);
+			for (const auto& [ym, ie] : monthly) {
+				wchar_t mbuf[24]{};
+				swprintf_s(mbuf, L"%04d-%02u", ym.first, ym.second);
+				pdf_addf(lines, L"%s: in %s / out %s / net %s", mbuf,
+					format_cents_w(ie.first).c_str(), format_cents_w(ie.second).c_str(),
+					format_cents_w(ie.first - ie.second).c_str());
+			}
+			pdf_add_line(lines, L"");
+		}
+
+		pdf_add_line(lines, L"Net Worth & Goals", 2, 12.f);
+		if (!app.netWorth.series.empty()) {
+			pdf_addf(lines, L"Net Worth (IDR): %s | Accounts: %zu | Unassigned: %s",
+				format_cents_w(app.netWorth.series.back().totalCents).c_str(),
+				app.netWorth.accounts.size(),
+				format_cents_w(app.netWorth.unassignedCents).c_str());
+		}
+		else {
+			pdf_add_line(lines, L"Net Worth: no account data");
+		}
+		const auto todaySd = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
+		for (const auto& g : app.goals) {
+			const auto ev = evaluate_goal(g, idr, todaySd);
+			std::wstring status = !ev.valid ? L"N/A"
+				: (ev.monthsNeeded < 0 ? L"No savings" : (ev.onTrack ? L"On track" : L"Behind"));
+			std::wstring line = utf8_to_wide(g.name) + L": " + format_cents_w(g.savedCents)
+				+ L" / " + format_cents_w(g.targetCents)
+				+ L" (" + std::to_wstring(static_cast<int>(ev.progressPct)) + L"%) — " + status;
+			if (ev.projectedDate && ev.projectedDate->ok()) {
+				line += L", projected " + format_date_w(*ev.projectedDate);
+			}
+			pdf_add_line(lines, line);
+		}
+
+		// ---- Susun PDF ----
+		constexpr int kLinesPerPage = 48;
+		std::vector<std::vector<PdfLine>> pages;
+		for (std::size_t i = 0; i < lines.size(); i += kLinesPerPage) {
+			const std::size_t n = std::min<std::size_t>(kLinesPerPage, lines.size() - i);
+			pages.emplace_back(lines.begin() + static_cast<std::ptrdiff_t>(i),
+				lines.begin() + static_cast<std::ptrdiff_t>(i + n));
+		}
+		if (pages.empty()) pages.push_back({});
+
+		// obj numbering: 1 catalog, 2 pages, 3 F1, 4 F2, then per page: pageObj, contentObj
+		const int pageCount = static_cast<int>(pages.size());
+		const int firstPageObj = 5;
+		const int totalObjs = 4 + pageCount * 2;
+
+		std::string pdf;
+		pdf.reserve(64 * 1024);
+		std::vector<std::size_t> offsets(static_cast<std::size_t>(totalObjs) + 1, 0);
+		auto emit_obj = [&](int num, const std::string& body) {
+			offsets[static_cast<std::size_t>(num)] = pdf.size();
+			pdf += std::to_string(num) + " 0 obj\n" + body + "\nendobj\n";
+		};
+
+		pdf = "%PDF-1.4\n";
+		emit_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+		{
+			std::string kids;
+			for (int i = 0; i < pageCount; ++i) {
+				if (i) kids += ' ';
+				kids += std::to_string(firstPageObj + i * 2) + " 0 R";
+			}
+			emit_obj(2, "<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(pageCount) + " >>");
+		}
+		emit_obj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+		emit_obj(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>");
+
+		for (int i = 0; i < pageCount; ++i) {
+			float y = 0.f;
+			const std::string content = pdf_content_stream(pages[static_cast<std::size_t>(i)], y);
+			const int pageObj = firstPageObj + i * 2;
+			const int contObj = pageObj + 1;
+			emit_obj(pageObj,
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+				"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> "
+				"/Contents " + std::to_string(contObj) + " 0 R >>");
+			emit_obj(contObj,
+				"<< /Length " + std::to_string(content.size()) + " >>\nstream\n" + content + "endstream");
+		}
+
+		const std::size_t xrefPos = pdf.size();
+		pdf += "xref\n0 " + std::to_string(totalObjs + 1) + "\n";
+		pdf += "0000000000 65535 f \n";
+		for (int i = 1; i <= totalObjs; ++i) {
+			char xbuf[32]{};
+			std::snprintf(xbuf, sizeof(xbuf), "%010zu 00000 n \n", offsets[static_cast<std::size_t>(i)]);
+			pdf += xbuf;
+		}
+		pdf += "trailer\n<< /Size " + std::to_string(totalObjs + 1) + " /Root 1 0 R >>\n";
+		pdf += "startxref\n" + std::to_string(xrefPos) + "\n%%EOF\n";
+
+		std::ofstream out(fileBuf, std::ios::binary | std::ios::trunc);
+		if (!out.is_open()) return false;
+		out.write(pdf.data(), static_cast<std::streamsize>(pdf.size()));
+		return static_cast<bool>(out);
+	}
+
 	struct FormInput {
 		EntryKind kind{ EntryKind::Expense };
 		int catIndex{};
@@ -2719,23 +3019,295 @@ namespace {
 		SetWindowTextW(app.ui.account, utf8_to_wide(e.account).c_str());
 	}
 
-	bool delete_selected_expense(AppRuntime& app) {
+	// Index real (controller) dari semua baris listview yang terseleksi, urut ascending.
+	std::vector<std::size_t> selected_real_indices(const AppRuntime& app) {
+		std::vector<std::size_t> out;
+		if (!app.ui.listExpenses) return out;
+		int row = ListView_GetNextItem(app.ui.listExpenses, -1, LVNI_SELECTED);
+		while (row >= 0) {
+			if (static_cast<std::size_t>(row) < app.visibleIndices.size()) {
+				out.push_back(app.visibleIndices[static_cast<std::size_t>(row)]);
+			}
+			row = ListView_GetNextItem(app.ui.listExpenses, row, LVNI_SELECTED);
+		}
+		return out;
+	}
+
+	bool delete_selected_expenses(AppRuntime& app) {
 		if (!app.controller) return false;
-		const int selRow = ListView_GetNextItem(app.ui.listExpenses, -1, LVNI_SELECTED);
-		if (selRow < 0 || static_cast<std::size_t>(selRow) >= app.visibleIndices.size()) {
+		auto idxs = selected_real_indices(app);
+		if (idxs.empty()) {
 			set_status(app, L"Select a table row first.");
 			return false;
 		}
-		const std::size_t realIdx = app.visibleIndices[static_cast<std::size_t>(selRow)];
-		const std::string removedDesc = app.controller->items()[realIdx].description;
-		push_undo_snapshot(app);
-		if (app.controller->removeAt(realIdx)) {
-			app.dirty = true; app.editingIndex.reset();
-			append_audit_log(app.controller->csvPath(), "DELETE", removedDesc);
-			sync_month_combo(app); rebuild_workbench(app);
-			return true;
+		if (idxs.size() > 1) {
+			wchar_t msg[160]{};
+			swprintf_s(msg, L"Delete %zu selected transactions?", idxs.size());
+			if (MessageBoxW(app.mainHwnd, msg, L"Sen-Money", MB_YESNO | MB_ICONWARNING) != IDYES) {
+				return false;
+			}
 		}
-		return false;
+		push_undo_snapshot(app);
+		std::sort(idxs.begin(), idxs.end(), std::greater<std::size_t>{});
+		std::string firstDesc = app.controller->items()[idxs.back()].description;
+		for (const auto idx : idxs) app.controller->removeAt(idx);
+		app.dirty = true; app.editingIndex.reset();
+		append_audit_log(app.controller->csvPath(), "DELETE", firstDesc + (idxs.size() > 1 ? " x" + std::to_string(idxs.size()) : ""));
+		sync_month_combo(app); rebuild_workbench(app);
+		return true;
+	}
+
+	// ---------- Auxiliary modal dialogs (Split / Set Category) ----------
+
+	enum class AuxDlgMode { Split, SetCategory };
+
+	struct AuxDlgState {
+		AuxDlgMode mode{};
+		Expense orig{};
+		bool isIncome{};
+		std::vector<Expense> splitResult{};
+		std::size_t selCount{};
+		int catResult{ -1 };
+		HWND combos[4]{};
+		HWND edits[4]{};
+		HWND statusLbl{};
+		HFONT font{};
+		HINSTANCE hInst{};
+	};
+
+	constexpr int AUX_ID_OK = 1;
+	constexpr int AUX_ID_CANCEL = 2;
+	constexpr int AUX_ID_COMBO_BASE = 100;
+	constexpr int AUX_ID_EDIT_BASE = 200;
+
+	void aux_dlg_set_status(AuxDlgState& st, const wchar_t* msg) {
+		if (st.statusLbl) SetWindowTextW(st.statusLbl, msg);
+	}
+
+	void aux_dlg_ok(AuxDlgState& st, HWND dlg) {
+		if (st.mode == AuxDlgMode::SetCategory) {
+			const int sel = static_cast<int>(SendMessageW(st.combos[0], CB_GETCURSEL, 0, 0));
+			if (sel < 0) { aux_dlg_set_status(st, L"Pick a category."); return; }
+			st.catResult = sel;
+			DestroyWindow(dlg);
+			return;
+		}
+
+		// Split: kumpulkan baris terisi
+		struct Part { int cat{}; std::int64_t cents{}; };
+		std::vector<Part> parts;
+		std::int64_t sum = 0;
+		for (int i = 0; i < 4; ++i) {
+			const std::wstring amtW = get_window_text_w(st.edits[i]);
+			if (amtW.empty()) continue;
+			const auto v = parse_amount_user(amtW);
+			if (!v || *v <= 0.0) {
+				aux_dlg_set_status(st, L"Each part amount must be > 0.");
+				return;
+			}
+			const int cat = static_cast<int>(SendMessageW(st.combos[i], CB_GETCURSEL, 0, 0));
+			if (cat < 0) {
+				aux_dlg_set_status(st, L"Pick a category for every part.");
+				return;
+			}
+			const std::int64_t c = double_to_cents(*v);
+			parts.push_back({ cat, c });
+			sum += c;
+		}
+		if (parts.size() < 2) {
+			aux_dlg_set_status(st, L"Need at least 2 non-empty parts.");
+			return;
+		}
+		if (sum != st.orig.amountCents) {
+			wchar_t buf[160]{};
+			swprintf_s(buf, L"Parts sum %s but original is %s.",
+				format_cents_w(sum).c_str(), format_cents_w(st.orig.amountCents).c_str());
+			aux_dlg_set_status(st, buf);
+			return;
+		}
+		int partNo = 0;
+		for (const auto& p : parts) {
+			Expense e = st.orig;
+			e.description += " (part " + std::to_string(++partNo) + "/" + std::to_string(parts.size()) + ")";
+			if (st.isIncome) {
+				e.ic = static_cast<IncomeCategory>(std::clamp(p.cat, 0, static_cast<int>(std::size(kIncomeCategories)) - 1));
+				e.ec = ExpenseCategory::Miscellaneous;
+			}
+			else {
+				e.ec = static_cast<ExpenseCategory>(std::clamp(p.cat, 0, static_cast<int>(std::size(kCategories)) - 1));
+			}
+			e.amountCents = p.cents;
+			st.splitResult.push_back(std::move(e));
+		}
+		DestroyWindow(dlg);
+	}
+
+	LRESULT CALLBACK aux_dlg_proc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+		auto* st = reinterpret_cast<AuxDlgState*>(GetWindowLongPtrW(dlg, GWLP_USERDATA));
+		switch (msg) {
+		case WM_CREATE: {
+			st = static_cast<AuxDlgState*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+			SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+			st->font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+				DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+				CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+			const bool split = (st->mode == AuxDlgMode::Split);
+			const int rows = split ? 4 : 1;
+			int y = 14;
+
+			wchar_t title[256]{};
+			if (split) {
+				swprintf_s(title, L"Split: %s — total %s",
+					utf8_to_wide(st->orig.description).c_str(),
+					format_cents_w(st->orig.amountCents).c_str());
+			}
+			else {
+				swprintf_s(title, L"Set category (%zu rows)", st->selCount);
+			}
+			HWND lblTitle = CreateWindowExW(0, L"STATIC", title, WS_CHILD | WS_VISIBLE,
+				10, y, 500, 20, dlg, nullptr, st->hInst, nullptr);
+			y += 26;
+
+			const wchar_t* const* cats = st->isIncome ? kIncomeCategories : kCategories;
+			const int catCount = st->isIncome ? static_cast<int>(std::size(kIncomeCategories))
+				: static_cast<int>(std::size(kCategories));
+			for (int i = 0; i < rows; ++i) {
+				if (split) {
+					wchar_t partLbl[32]{};
+					swprintf_s(partLbl, L"Part %d", i + 1);
+					HWND pl = CreateWindowExW(0, L"STATIC", partLbl, WS_CHILD | WS_VISIBLE,
+						10, y + 4, 44, 16, dlg, nullptr, st->hInst, nullptr);
+					SendMessageW(pl, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+				}
+				HWND cb = CreateWindowExW(0, L"COMBOBOX", nullptr,
+					WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+					split ? 60 : 10, y, split ? 190 : 300, 200, dlg,
+					reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_COMBO_BASE + i)), st->hInst, nullptr);
+				for (int c = 0; c < catCount; ++c) {
+					SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(cats[c]));
+				}
+				SendMessageW(cb, CB_SETCURSEL, 0, 0);
+				SendMessageW(cb, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+				st->combos[i] = cb;
+
+				if (split) {
+					HWND ed = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+						WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+						260, y, 130, 22, dlg,
+						reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_EDIT_BASE + i)), st->hInst, nullptr);
+					SendMessageW(ed, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+					st->edits[i] = ed;
+				}
+				y += 30;
+			}
+
+			st->statusLbl = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+				10, y + 2, 480, 18, dlg, nullptr, st->hInst, nullptr);
+			SendMessageW(st->statusLbl, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+			y += 26;
+
+			HWND btnOk = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+				340, y, 80, 26, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_OK)), st->hInst, nullptr);
+			HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+				430, y, 80, 26, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_CANCEL)), st->hInst, nullptr);
+			SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+			SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+			SendMessageW(lblTitle, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+			return 0;
+		}
+		case WM_COMMAND: {
+			const int id = LOWORD(wParam);
+			if (id == AUX_ID_OK) { aux_dlg_ok(*st, dlg); return 0; }
+			if (id == AUX_ID_CANCEL) { DestroyWindow(dlg); return 0; }
+			return 0;
+		}
+		case WM_CLOSE:
+			DestroyWindow(dlg);
+			return 0;
+		case WM_DESTROY:
+			if (st && st->font) { DeleteObject(st->font); st->font = nullptr; }
+			// Bangunkan modal loop tanpa mematikan app (WM_NULL diabaikan dispatcher).
+			PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
+			return 0;
+		}
+		return DefWindowProcW(dlg, msg, wParam, lParam);
+	}
+
+	bool ensure_aux_dlg_class(HINSTANCE hInst) {
+		static bool done = false;
+		if (done) return true;
+		WNDCLASSEXW wc{};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = aux_dlg_proc;
+		wc.hInstance = hInst;
+		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+		wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+		wc.lpszClassName = L"SenMoneyAuxDlg";
+		done = (RegisterClassExW(&wc) != 0);
+		return done;
+	}
+
+	void center_on_parent(HWND dlg, HWND parent, int w, int h) {
+		RECT pr{};
+		GetWindowRect(parent, &pr);
+		const int x = pr.left + ((pr.right - pr.left) - w) / 2;
+		const int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+		SetWindowPos(dlg, nullptr, x, y, w, h, SWP_NOZORDER);
+	}
+
+	// Jalankan modal loop sederhana sampai window ditutup.
+	void run_modal_dlg(HWND dlg) {
+		ShowWindow(dlg, SW_SHOW);
+		UpdateWindow(dlg);
+		MSG m{};
+		while (IsWindow(dlg) && GetMessageW(&m, nullptr, 0, 0)) {
+			// IsDialogMessage memberi navigasi Tab + Enter=default button
+			// hanya untuk pesan milik dialog ini (bukan window utama).
+			if ((m.hwnd == dlg || IsChild(dlg, m.hwnd)) && IsDialogMessageW(dlg, &m)) continue;
+			TranslateMessage(&m);
+			DispatchMessageW(&m);
+		}
+	}
+
+	std::optional<std::vector<Expense>> show_split_dialog(HWND parent, const Expense& orig) {
+		HINSTANCE hInst = GetModuleHandleW(nullptr);
+		if (!ensure_aux_dlg_class(hInst)) return std::nullopt;
+		AuxDlgState st{};
+		st.mode = AuxDlgMode::Split;
+		st.orig = orig;
+		st.isIncome = is_income(orig);
+		st.hInst = hInst;
+		HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"SenMoneyAuxDlg",
+			L"Split transaction", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+			CW_USEDEFAULT, CW_USEDEFAULT, 540, 300, parent, nullptr, hInst, &st);
+		if (!dlg) return std::nullopt;
+		EnableWindow(parent, FALSE);
+		center_on_parent(dlg, parent, 540, 300);
+		run_modal_dlg(dlg);
+		EnableWindow(parent, TRUE);
+		SetFocus(parent);
+		if (st.splitResult.size() >= 2) return st.splitResult;
+		return std::nullopt;
+	}
+
+	int show_category_dialog(HWND parent, bool isIncome, std::size_t selCount) {
+		HINSTANCE hInst = GetModuleHandleW(nullptr);
+		if (!ensure_aux_dlg_class(hInst)) return -1;
+		AuxDlgState st{};
+		st.mode = AuxDlgMode::SetCategory;
+		st.isIncome = isIncome;
+		st.selCount = selCount;
+		st.hInst = hInst;
+		HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"SenMoneyAuxDlg",
+			L"Set category", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+			CW_USEDEFAULT, CW_USEDEFAULT, 380, 160, parent, nullptr, hInst, &st);
+		if (!dlg) return -1;
+		EnableWindow(parent, FALSE);
+		center_on_parent(dlg, parent, 380, 160);
+		run_modal_dlg(dlg);
+		EnableWindow(parent, TRUE);
+		SetFocus(parent);
+		return st.catResult;
 	}
 
 	void update_chart_tooltip(HWND hWnd, AppRuntime& app, POINT ptClient) {
@@ -3014,6 +3586,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.btnExport = make_ctl(hWnd, L"BUTTON", L"Export", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_EXPORT, hInst);
 		ui.btnImport = make_ctl(hWnd, L"BUTTON", L"Import", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_IMPORT, hInst);
 		ui.btnReset = make_ctl(hWnd, L"BUTTON", L"Reset", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_RESET, hInst);
+		ui.btnSplit = make_ctl(hWnd, L"BUTTON", L"Split", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_SPLIT, hInst);
+		ui.btnPdf = make_ctl(hWnd, L"BUTTON", L"PDF", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_PDF, hInst);
 
 		ui.tab = make_ctl(hWnd, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, ID_TAB_MAIN, hInst);
 		const wchar_t* tabs[] = {
@@ -3028,7 +3602,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.chartFiltered = make_ctl(hWnd, L"BUTTON", L"Scope: Filtered", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, ID_CHK_CHART_F, hInst);
 		SendMessageW(ui.chartFiltered, BM_SETCHECK, BST_CHECKED, 0);
 
-		const DWORD lvStyle = WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
+		const DWORD lvStyle = WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS;
 		ui.listExpenses = make_ctl(hWnd, WC_LISTVIEWW, L"", lvStyle, ID_LV_EXPENSES, hInst);
 		ListView_SetExtendedListViewStyle(ui.listExpenses, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 		const wchar_t* expHdr[] = { L"Date", L"Type", L"Category", L"Amount", L"Ccy", L"Account", L"Description" };
@@ -3077,9 +3651,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.listRecurring = make_ctl(hWnd, WC_LISTVIEWW, L"", lvStyle, ID_LV_RECURRING, hInst);
 		ListView_SetExtendedListViewStyle(ui.listRecurring, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 		{
-			const wchar_t* rh[] = { L"Merchant", L"Category", L"Avg", L"Interval (days)", L"Cnt" };
-			const int rw[] = { 150, 110, 120, 110, 60 };
-			for (int i = 0; i < 5; ++i) {
+			const wchar_t* rh[] = { L"Merchant", L"Category", L"Avg", L"Interval (days)", L"Cnt", L"Last seen", L"Next due" };
+			const int rw[] = { 130, 100, 100, 90, 50, 90, 90 };
+			for (int i = 0; i < 7; ++i) {
 				LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
 				col.pszText = const_cast<wchar_t*>(rh[i]); col.cx = rw[i];
 				col.fmt = (i >= 2) ? LVCFMT_RIGHT : LVCFMT_LEFT;
@@ -3333,6 +3907,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			HMENU m = CreatePopupMenu();
 			AppendMenuW(m, MF_STRING, IDM_CTX_EDIT, L"Edit\tEnter");
 			AppendMenuW(m, MF_STRING, IDM_CTX_DUP, L"Duplicate");
+			AppendMenuW(m, MF_STRING, IDM_CTX_SETCAT, L"Set Category…");
 			AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 			AppendMenuW(m, MF_STRING, IDM_CTX_DEL, L"Delete\tDel");
 			const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, ptScreen.x, ptScreen.y, 0, hWnd, nullptr);
@@ -3489,7 +4064,60 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				set_status(*app, L"Edit cancelled."); return 0;
 			}
 			if (wmId == ID_BTN_DELETE) {
-				delete_selected_expense(*app);
+				delete_selected_expenses(*app);
+				return 0;
+			}
+			if (wmId == ID_BTN_SPLIT) {
+				const auto idxs = selected_real_indices(*app);
+				if (idxs.empty()) {
+					set_status(*app, L"Select a table row first.");
+					return 0;
+				}
+				const std::size_t realIdx = idxs.front();
+				const Expense orig = app->controller->items()[realIdx];
+				auto parts = show_split_dialog(hWnd, orig);
+				if (parts && parts->size() >= 2) {
+					push_undo_snapshot(*app);
+					if (app->controller->replaceAt(realIdx, std::move(*parts))) {
+						app->dirty = true; app->editingIndex.reset();
+						append_audit_log(app->controller->csvPath(), "SPLIT", orig.description);
+						sync_month_combo(*app); rebuild_workbench(*app);
+						set_status(*app, L"Transaction split into parts.");
+					}
+				}
+				return 0;
+			}
+			if (wmId == ID_BTN_PDF) {
+				if (export_report_pdf(hWnd, *app)) {
+					set_status(*app, L"PDF report exported.");
+				}
+				return 0;
+			}
+			if (wmId == IDM_CTX_SETCAT) {
+				const auto idxs = selected_real_indices(*app);
+				if (idxs.empty()) return 0;
+				const bool inc = is_income(app->controller->items()[idxs.front()]);
+				const int ci = show_category_dialog(hWnd, inc, idxs.size());
+				if (ci < 0) return 0;
+				push_undo_snapshot(*app);
+				std::size_t changed = 0;
+				for (const auto idx : idxs) {
+					Expense e = app->controller->items()[idx];
+					if (is_income(e) != inc) continue; // hanya baris sejenis
+					if (inc) {
+						e.ic = static_cast<IncomeCategory>(std::clamp(ci, 0, static_cast<int>(std::size(kIncomeCategories)) - 1));
+						e.ec = ExpenseCategory::Miscellaneous;
+					}
+					else {
+						e.ec = static_cast<ExpenseCategory>(std::clamp(ci, 0, static_cast<int>(std::size(kCategories)) - 1));
+					}
+					if (app->controller->updateAt(idx, std::move(e))) ++changed;
+				}
+				if (changed > 0) {
+					app->dirty = true; app->editingIndex.reset();
+					append_audit_log(app->controller->csvPath(), "SETCAT", "rows=" + std::to_string(changed));
+					sync_month_combo(*app); rebuild_workbench(*app);
+				}
 				return 0;
 			}
 			if (wmId == IDM_CTX_EDIT) {
@@ -3514,7 +4142,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				return 0;
 			}
 			if (wmId == IDM_CTX_DEL) {
-				delete_selected_expense(*app);
+				delete_selected_expenses(*app);
 				return 0;
 			}
 			if (wmId == ID_BTN_UNDO) {

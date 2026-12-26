@@ -20,6 +20,7 @@ public:
 
 	bool updateAt(std::size_t index, Expense updated);
 	bool removeAt(std::size_t index) noexcept;
+	bool replaceAt(std::size_t index, std::vector<Expense> replacements);
 	void clearItems() noexcept;
 
 	[[nodiscard]] std::span<const Expense> items() const noexcept {

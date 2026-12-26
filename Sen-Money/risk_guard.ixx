@@ -1,5 +1,6 @@
 module;
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -17,6 +18,7 @@ export struct RecurringRule {
 	std::int64_t avgAmountCents{};
 	double avgIntervalDays{};
 	std::size_t occurrences{};
+	std::chrono::sys_days lastDay{};
 };
 
 export struct DuplicateAlert {

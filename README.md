@@ -12,7 +12,9 @@ Personal Expense & Income Analytics Workbench — Win32/GDI desktop app dengan C
 - **Analytics engine** (C++20 modules):
   - Category metrics, Pareto 80/20, distribution stats
   - Outlier detection (Z-Score / IQR Fence / Modified Z) + decomposition (recurring vs true anomaly)
-  - Recurring expense detection, duplicate detection (near O(n log n))
+  - Recurring expense detection + next-due projection, duplicate detection (near O(n log n))
+  - Split transaction (≤4 parts, total-preserving) & multi-select ledger (bulk delete / set category)
+  - PDF report export (KPI, scope, categories, monthly totals, net worth & goals)
   - EMA trend, rolling drift / regime-shift detection, weekday-vs-weekend effect (Welch t-test p-value)
   - Burn rate, budget pacing (SPI), monthly comparison (MoM)
   - Monte Carlo runway (block bootstrap, regime-stress aware)
@@ -70,7 +72,9 @@ Output: `x64/Debug/Sen-Money.exe`
 - **Amount** accepts `25000`, `25,000`, `25,000.50`, `25.000,50` — plain digits auto-group with thousand separators while typing
 - **Description** & **Account** have autocomplete from transaction history (dropdown, free typing allowed)
 - Form validation shows inline in the status bar (focus jumps to the bad field), no popups
-- Double-click baris ledger / right-click → context menu (Edit, Duplicate, Delete)
+- Double-click baris ledger / right-click → context menu (Edit, Duplicate, Delete, Set Category…)
+- **Split** button splits the selected transaction into up to 4 category/amount parts (undoable)
+- Ledger supports multi-select (Ctrl/Shift+click): Delete removes all selected, Set Category applies to all same-kind rows
 - Klik baris chart kategori untuk filter
 - Field **From**/**To** di bar filter untuk rentang tanggal custom (YYYY-MM-DD)
 - Tab **Net Worth**: bottom form to add/update/delete accounts; **Planning**: form to add/update/delete goals
