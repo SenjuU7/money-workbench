@@ -53,6 +53,7 @@ export struct SavingsGoal {
 	std::int64_t targetCents{};
 	std::int64_t savedCents{};
 	std::chrono::year_month_day deadline{}; // ok()==false berarti tanpa deadline
+	std::int64_t monthlySaveCents{}; // >0 = override laju tabung/bulan utk proyeksi; 0 = auto (rata-rata net)
 };
 
 export [[nodiscard]] constexpr bool is_expense(const Expense& e) noexcept {

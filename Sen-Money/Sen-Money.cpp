@@ -112,6 +112,7 @@ namespace {
 	constexpr int ID_PNL_DASH = 1069;
 	constexpr int ID_LV_CASHFLOW = 1070;
 	constexpr int ID_BTN_THEME = 1071;
+	constexpr int ID_EDT_GOAL_SAVEMO = 1072;
 	constexpr int ID_LV_ACCOUNTS = 1048;
 	constexpr int ID_EDT_ACC_NAME = 1049;
 	constexpr int ID_EDT_ACC_OPEN = 1050;
@@ -295,6 +296,8 @@ namespace {
 		HWND edtGoalSaved{};
 		HWND lblGoalDeadline{};
 		HWND edtGoalDeadline{};
+		HWND lblGoalSaveMo{};
+		HWND edtGoalSaveMo{};
 		HWND btnGoalAdd{};
 		HWND btnGoalEdit{};
 		HWND btnGoalDel{};
@@ -817,6 +820,10 @@ namespace {
 			if (cols.size() > 3 && !cols[3].empty()) {
 				if (auto d = parse_ymd_iso(cols[3])) g.deadline = *d;
 			}
+			if (cols.size() > 4 && !cols[4].empty()) {
+				g.monthlySaveCents = double_to_cents(std::strtod(cols[4].c_str(), nullptr));
+				if (g.monthlySaveCents < 0) g.monthlySaveCents = 0;
+			}
 			if (g.name.empty() || g.targetCents <= 0) continue;
 			app.goals.push_back(std::move(g));
 		}
@@ -826,13 +833,13 @@ namespace {
 		if (!app.controller) return false;
 		std::ofstream out(goals_csv_path(app.controller->csvPath()), std::ios::trunc);
 		if (!out.is_open()) return false;
-		out << "name,target,saved,deadline\n";
+		out << "name,target,saved,deadline,save_mo\n";
 		for (const auto& g : app.goals) {
 			out << csv_field(g.name) << ','
 				<< cents_to_double(g.targetCents) << ','
 				<< cents_to_double(g.savedCents) << ',';
 			if (g.deadline.ok()) out << ymd_to_iso(g.deadline);
-			out << '\n';
+			out << ',' << cents_to_double(g.monthlySaveCents) << '\n';
 		}
 		return static_cast<bool>(out);
 	}
@@ -1010,6 +1017,8 @@ namespace {
 		SetWindowTextW(app.ui.edtGoalSaved, format_cents_w(g.savedCents).c_str());
 		SetWindowTextW(app.ui.edtGoalDeadline,
 			g.deadline.ok() ? format_date_w(g.deadline).c_str() : L"");
+		SetWindowTextW(app.ui.edtGoalSaveMo,
+			g.monthlySaveCents > 0 ? format_cents_w(g.monthlySaveCents).c_str() : L"");
 		wchar_t st[160]{};
 		swprintf_s(st, L"Editing goal '%s' - change fields then Add/Update.", utf8_to_wide(g.name).c_str());
 		set_status(app, st);
@@ -1355,6 +1364,8 @@ namespace {
 		ShowWindow(app.ui.edtGoalSaved, s7);
 		ShowWindow(app.ui.lblGoalDeadline, s7);
 		ShowWindow(app.ui.edtGoalDeadline, s7);
+		ShowWindow(app.ui.lblGoalSaveMo, s7);
+		ShowWindow(app.ui.edtGoalSaveMo, s7);
 		ShowWindow(app.ui.btnGoalAdd, s7);
 		ShowWindow(app.ui.btnGoalEdit, s7);
 		ShowWindow(app.ui.btnGoalDel, s7);
@@ -1776,13 +1787,17 @@ namespace {
 				ListView_SetItemText(app.ui.listGoals, row, 1, tgtW.data());
 				std::wstring svW = format_cents_w(g.savedCents);
 				ListView_SetItemText(app.ui.listGoals, row, 2, svW.data());
+				// Save/mo: override user atau "auto" (rata-rata net historis).
+				std::wstring smoW = (g.monthlySaveCents > 0)
+					? format_cents_w(g.monthlySaveCents) : L"auto";
+				ListView_SetItemText(app.ui.listGoals, row, 3, smoW.data());
 				wchar_t pctBuf[24]{};
 				swprintf_s(pctBuf, L"%.0f%%", ev.progressPct);
-				ListView_SetItemText(app.ui.listGoals, row, 3, pctBuf);
+				ListView_SetItemText(app.ui.listGoals, row, 4, pctBuf);
 				std::wstring dlW = g.deadline.ok() ? format_date_w(g.deadline) : L"-";
-				ListView_SetItemText(app.ui.listGoals, row, 4, dlW.data());
+				ListView_SetItemText(app.ui.listGoals, row, 5, dlW.data());
 				std::wstring pjW = (ev.projectedDate && ev.projectedDate->ok()) ? format_date_w(*ev.projectedDate) : L"-";
-				ListView_SetItemText(app.ui.listGoals, row, 5, pjW.data());
+				ListView_SetItemText(app.ui.listGoals, row, 6, pjW.data());
 				std::wstring status;
 				if (!ev.valid) {
 					status = L"N/A";
@@ -1794,7 +1809,7 @@ namespace {
 					status = L"Reached";
 				}
 				else {
-					wchar_t sb[80]{};
+					wchar_t sb[160]{};
 					if (ev.onTrack) {
 						swprintf_s(sb, L"On track ~%dmo", ev.monthsNeeded);
 					}
@@ -1806,12 +1821,31 @@ namespace {
 								- (static_cast<int>(g.deadline.year()) * 12 + static_cast<unsigned>(g.deadline.month()));
 							if (lateMo < 0) lateMo = 0;
 						}
-						if (lateMo > 0) swprintf_s(sb, L"Behind ~%dmo", lateMo);
+						// Sinkron dgn deadline: kalau Behind, tampilkan laju tabung
+						// yang dibutuhkan per bulan agar tepat waktu.
+						if (lateMo > 0 && g.deadline.ok()) {
+							const auto tdy = std::chrono::year_month_day{ today };
+							const int curIdx = static_cast<int>(tdy.year()) * 12 + static_cast<unsigned>(tdy.month());
+							const int dlIdx = static_cast<int>(g.deadline.year()) * 12 + static_cast<unsigned>(g.deadline.month());
+							const int monthsLeft = dlIdx - curIdx;
+							const std::int64_t remaining = g.targetCents - g.savedCents;
+							if (monthsLeft > 0 && remaining > 0) {
+								const double req = static_cast<double>(remaining) / static_cast<double>(monthsLeft);
+								const double idr = req / 100.0;
+								wchar_t reqBuf[24]{};
+								if (idr >= 1e6) swprintf_s(reqBuf, L"%.1fM", idr / 1e6);
+								else if (idr >= 1e3) swprintf_s(reqBuf, L"%.0fK", idr / 1e3);
+								else swprintf_s(reqBuf, L"%.0f", idr);
+								swprintf_s(sb, L"Behind ~%dmo (need %s/mo)", lateMo, reqBuf);
+							}
+							else swprintf_s(sb, L"Behind ~%dmo", lateMo);
+						}
+						else if (lateMo > 0) swprintf_s(sb, L"Behind ~%dmo", lateMo);
 						else swprintf_s(sb, L"Behind");
 					}
 					status = sb;
 				}
-				ListView_SetItemText(app.ui.listGoals, row, 6, const_cast<LPWSTR>(status.c_str()));
+				ListView_SetItemText(app.ui.listGoals, row, 7, const_cast<LPWSTR>(status.c_str()));
 			}
 			SendMessageW(app.ui.listGoals, WM_SETREDRAW, TRUE, 0);
 			InvalidateRect(app.ui.listGoals, nullptr, TRUE);
@@ -3421,7 +3455,7 @@ namespace {
 
 		// Tab 6: Planning — goals list + inline form + cash-flow list
 		{
-			const int formH6 = 34;
+			const int formH6 = 62;
 			const int hdr6 = 20;
 			const int goalsH = std::max(110, static_cast<int>(ih * 0.40));
 			SetWindowPos(app.ui.lblGoalHdr, nullptr, inner.left, inner.top, iw, hdr6, SWP_NOZORDER);
@@ -3445,6 +3479,10 @@ namespace {
 			SetWindowPos(app.ui.btnGoalEdit, nullptr, gx, fy, 56, ctlH, SWP_NOZORDER);
 			gx += 62;
 			SetWindowPos(app.ui.btnGoalDel, nullptr, gx, fy, 70, ctlH, SWP_NOZORDER);
+			// Baris 2: override laju tabung/bulan untuk proyeksi (opsional).
+			const int fy2 = fy + ctlH + 6;
+			SetWindowPos(app.ui.lblGoalSaveMo, nullptr, inner.left, fy2, 58, 24, SWP_NOZORDER);
+			SetWindowPos(app.ui.edtGoalSaveMo, nullptr, inner.left + 60, fy2, 140, ctlH, SWP_NOZORDER);
 			const int cfHdrY = fy + formH6 + 2;
 			SetWindowPos(app.ui.lblCfHdr, nullptr, inner.left, cfHdrY, iw, 18, SWP_NOZORDER);
 			const int cfTop = cfHdrY + 20;
@@ -4825,12 +4863,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.listGoals = make_ctl(hWnd, WC_LISTVIEWW, L"", lvStyle, ID_LV_GOALS, hInst);
 		ListView_SetExtendedListViewStyle(ui.listGoals, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 		{
-			const wchar_t* gh[] = { L"Target", L"Target (IDR)", L"Saved", L"Progress", L"Deadline", L"Projected", L"Status" };
-			const int gw[] = { 160, 140, 140, 80, 100, 100, 100 };
-			for (int i = 0; i < 7; ++i) {
+			const wchar_t* gh[] = { L"Goal", L"Target (IDR)", L"Saved", L"Save/mo", L"Progress", L"Deadline", L"Projected", L"Status" };
+			const int gw[] = { 130, 125, 115, 105, 70, 100, 100, 160 };
+			for (int i = 0; i < 8; ++i) {
 				LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
 				col.pszText = const_cast<wchar_t*>(gh[i]); col.cx = gw[i];
-				col.fmt = (i >= 1 && i <= 3) ? LVCFMT_RIGHT : LVCFMT_LEFT;
+				col.fmt = (i >= 1 && i <= 4) ? LVCFMT_RIGHT : LVCFMT_LEFT;
 				ListView_InsertColumn(ui.listGoals, i, &col);
 			}
 		}
@@ -4844,6 +4882,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.lblGoalDeadline = make_ctl(hWnd, L"STATIC", L"Deadline", WS_CHILD | WS_VISIBLE, 0, hInst);
 		ui.edtGoalDeadline = make_ctl(hWnd, L"EDIT", L"", editStyle, ID_EDT_GOAL_DEADLINE, hInst);
 		SendMessageW(ui.edtGoalDeadline, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"YYYY-MM-DD"));
+		ui.lblGoalSaveMo = make_ctl(hWnd, L"STATIC", L"Save/mo", WS_CHILD | WS_VISIBLE, 0, hInst);
+		ui.edtGoalSaveMo = make_ctl(hWnd, L"EDIT", L"", editStyle, ID_EDT_GOAL_SAVEMO, hInst);
+		SendMessageW(ui.edtGoalSaveMo, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"IDR/mo, 0=auto"));
 		ui.btnGoalAdd = make_ctl(hWnd, L"BUTTON", L"Add/Update", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_GOAL_ADD, hInst);
 		ui.btnGoalEdit = make_ctl(hWnd, L"BUTTON", L"Edit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_GOAL_EDIT, hInst);
 		ui.btnGoalDel = make_ctl(hWnd, L"BUTTON", L"Delete", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_GOAL_DEL, hInst);
@@ -4882,7 +4923,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			return TRUE;
 			}, reinterpret_cast<LPARAM>(app));
 
-		for (HWND lbl : {ui.lblFilter, ui.lblMonth, ui.lblPreset, ui.lblSearch, ui.lblDateFrom, ui.lblDateTo, ui.lblKind, ui.lblCategory, ui.lblInCat, ui.lblCurrency, ui.lblAccount, ui.lblAmount, ui.lblDate, ui.lblDesc, ui.lblAnomaly, ui.lblRecRules, ui.lblDecompOut, ui.lblTagDrift, ui.lblBudget, ui.lblCutPct, ui.lblRecurring, ui.lblAccName, ui.lblAccOpen, ui.lblAccCur, ui.lblAccCcy, ui.lblGoalName, ui.lblGoalTarget, ui.lblGoalSaved, ui.lblGoalDeadline, ui.lblGoalHdr, ui.lblCfHdr, ui.lblRecent}) {
+		for (HWND lbl : {ui.lblFilter, ui.lblMonth, ui.lblPreset, ui.lblSearch, ui.lblDateFrom, ui.lblDateTo, ui.lblKind, ui.lblCategory, ui.lblInCat, ui.lblCurrency, ui.lblAccount, ui.lblAmount, ui.lblDate, ui.lblDesc, ui.lblAnomaly, ui.lblRecRules, ui.lblDecompOut, ui.lblTagDrift, ui.lblBudget, ui.lblCutPct, ui.lblRecurring, ui.lblAccName, ui.lblAccOpen, ui.lblAccCur, ui.lblAccCcy, ui.lblGoalName, ui.lblGoalTarget, ui.lblGoalSaved, ui.lblGoalDeadline, ui.lblGoalSaveMo, ui.lblGoalHdr, ui.lblCfHdr, ui.lblRecent}) {
 			SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(ui.fontBold), TRUE);
 		}
 
@@ -5692,6 +5733,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					sv = *pv;
 				}
 				const auto dl = parse_date_w(get_window_text_w(app->ui.edtGoalDeadline));
+				// Save/mo opsional: kosong/0 = auto (rata-rata net bulanan).
+				std::int64_t saveMoCents = 0;
+				const std::wstring smoW = get_window_text_w(app->ui.edtGoalSaveMo);
+				if (!smoW.empty()) {
+					const auto mv = parse_amount_user(smoW);
+					if (!mv || *mv < 0.0) {
+						MessageBoxW(hWnd, L"Invalid Save/mo amount (IDR/month, 0 or empty = auto).", L"Sen-Money", MB_OK | MB_ICONWARNING);
+						return 0;
+					}
+					saveMoCents = double_to_cents(*mv);
+				}
 				std::string nameU = wide_to_utf8(name);
 
 				// Mode edit: update goal yang sedang dimuat di form (rename aman).
@@ -5701,10 +5753,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					g.targetCents = double_to_cents(*tv);
 					g.savedCents = double_to_cents(sv);
 					g.deadline = dl.value_or(std::chrono::year_month_day{});
+					g.monthlySaveCents = saveMoCents;
 					app->editingGoal.reset();
 					save_goals_csv(*app);
 					++app->auxRevision;
 					SetWindowTextW(app->ui.edtGoalName, L"");
+					SetWindowTextW(app->ui.edtGoalSaveMo, L"");
 					rebuild_workbench(*app);
 					set_status(*app, L"Goal updated.");
 					notify_toast(*app, L"Goal updated.");
@@ -5718,6 +5772,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 						g.targetCents = double_to_cents(*tv);
 						g.savedCents = double_to_cents(sv);
 						g.deadline = dl.value_or(std::chrono::year_month_day{});
+						g.monthlySaveCents = saveMoCents;
 						found = true;
 						break;
 					}
@@ -5727,12 +5782,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					g.name = nameU;
 					g.targetCents = double_to_cents(*tv);
 					g.savedCents = double_to_cents(sv);
+					g.monthlySaveCents = saveMoCents;
 					if (dl) g.deadline = *dl;
 					app->goals.push_back(std::move(g));
 				}
 				save_goals_csv(*app);
 				++app->auxRevision;
 				SetWindowTextW(app->ui.edtGoalName, L"");
+				SetWindowTextW(app->ui.edtGoalSaveMo, L"");
 				rebuild_workbench(*app);
 				notify_toast(*app, L"Goal saved.");
 				return 0;

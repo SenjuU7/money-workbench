@@ -171,6 +171,12 @@ GoalEvaluation evaluate_goal(
 	g.progressPct = (goal.targetCents > 0)
 		? (100.0 * static_cast<double>(goal.savedCents) / static_cast<double>(goal.targetCents))
 		: 0.0;
+	// Override manual: user bisa set laju tabung/bulan sendiri supaya
+	// proyeksi sinkron dengan deadline yang diinginkan (berlaku juga saat
+	// history kosong — tidak perlu transaksi sama sekali).
+	if (goal.monthlySaveCents > 0) {
+		g.monthlyNetCents = static_cast<double>(goal.monthlySaveCents);
+	}
 
 	// net per bulan kalender
 	std::map<int, std::int64_t> monthNet; // key = year*12 + (month-1)
@@ -179,13 +185,15 @@ GoalEvaluation evaluate_goal(
 		const int key = static_cast<int>(e.date.year()) * 12 + static_cast<unsigned>(e.date.month()) - 1;
 		monthNet[key] += is_income(e) ? e.amountCents : -e.amountCents;
 	}
-	if (monthNet.empty()) {
+	if (monthNet.empty() && goal.monthlySaveCents <= 0) {
 		g.monthsNeeded = -1;
 		return g;
 	}
 	double sum = 0.0;
 	for (const auto& [k, v] : monthNet) sum += static_cast<double>(v);
-	g.monthlyNetCents = sum / static_cast<double>(monthNet.size());
+	if (goal.monthlySaveCents <= 0) {
+		g.monthlyNetCents = sum / static_cast<double>(monthNet.size());
+	}
 
 	const std::int64_t remaining = goal.targetCents - goal.savedCents;
 	if (remaining <= 0) {
