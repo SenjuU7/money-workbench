@@ -79,11 +79,13 @@ NetWorthResult compute_net_worth(
 	flows.reserve(items.size());
 
 	std::chrono::sys_days earliest = today;
+	std::chrono::sys_days latest = today;
 	bool haveTxn = false;
 	for (const auto& e : items) {
 		if (!e.date.ok()) continue;
 		const std::chrono::sys_days d{ e.date };
 		if (!haveTxn || d < earliest) earliest = d;
+		if (d > latest) latest = d;
 		haveTxn = true;
 		const std::int64_t signedCents = is_income(e) ? e.amountCents : -e.amountCents;
 		const auto it = accIdx.find(normalized_key(e.account));
@@ -113,8 +115,10 @@ NetWorthResult compute_net_worth(
 	std::int64_t assigned = 0;
 	for (std::size_t i = 0; i < real.size(); ++i) assigned += bal[i];
 
-	// bangun series harian dari cursor s/d today
-	for (auto d = cursor; d <= today; d += std::chrono::days{ 1 }) {
+	// Bangun series harian dari cursor s/d tanggal transaksi terakhir —
+	// transaksi ber-tanggal masa depan (mis. gaji terjadwal) tetap masuk
+	// saldo akhir agar konsisten dengan metrik arus kas.
+	for (auto d = cursor; d <= latest; d += std::chrono::days{ 1 }) {
 		const auto it = daily.find(d);
 		if (it != daily.end()) {
 			for (std::size_t i = 0; i < nAcc; ++i) {

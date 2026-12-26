@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -104,6 +105,8 @@ namespace {
 	constexpr int ID_EDT_DATE_TO = 1045;
 	constexpr int ID_PNL_NETWORTH = 1046;
 	constexpr int ID_PNL_CHART_NW = 1047;
+	constexpr int ID_PNL_DASH = 1048;
+	constexpr int ID_LV_RECENT = 1067;
 	constexpr int ID_LV_ACCOUNTS = 1048;
 	constexpr int ID_EDT_ACC_NAME = 1049;
 	constexpr int ID_EDT_ACC_OPEN = 1050;
@@ -111,6 +114,7 @@ namespace {
 	constexpr int ID_BTN_ACC_ADD = 1052;
 	constexpr int ID_BTN_ACC_DEL = 1053;
 	constexpr int ID_BTN_ACC_EDIT = 1065;
+	constexpr int ID_EDT_ACC_CUR = 1066;
 	constexpr int ID_LV_GOALS = 1054;
 	constexpr int ID_EDT_GOAL_NAME = 1055;
 	constexpr int ID_EDT_GOAL_TARGET = 1056;
@@ -226,12 +230,17 @@ namespace {
 
 		// Tab 5: Net Worth
 		HWND netWorthPanel{};
+		HWND dashboardPanel{};
+		HWND lblRecent{};
+		HWND listRecent{};
 		HWND chartNetWorth{};
 		HWND listAccounts{};
 		HWND lblAccName{};
 		HWND edtAccName{};
 		HWND lblAccOpen{};
 		HWND edtAccOpen{};
+		HWND lblAccCur{};
+		HWND edtAccCur{};
 		HWND lblAccCcy{};
 		HWND edtAccCcy{};
 		HWND btnAccAdd{};
@@ -845,19 +854,27 @@ namespace {
 	// Muat akun terpilih ke form; nilai diambil dari app.accounts (currency
 	// asli), bukan netWorth.accounts yang sudah terkonversi IDR.
 	// Baris "Unassigned" (name kosong) = konfigurasi bucket pseudo.
+	std::int64_t account_flow_cents(const AppRuntime& app, const std::string& accountName, const std::string& targetCcy);
+
 	void load_account_into_form(AppRuntime& app, std::size_t idx) {
 		if (!app.controller || idx >= app.accounts.size()) return;
 		const auto& a = app.accounts[idx];
 		app.editingAccount = idx;
+		const std::string accName = a.name;
+		const std::string accCcy = a.currency;
+		const std::int64_t flow = account_flow_cents(app, accName, accCcy);
+		const std::int64_t current = a.openingCents + flow;
 		if (a.name.find_first_not_of(" \t") == std::string::npos) {
 			SetWindowTextW(app.ui.edtAccName, L"(Unassigned)");
 			SetWindowTextW(app.ui.edtAccOpen, format_cents_w(a.openingCents).c_str());
+			SetWindowTextW(app.ui.edtAccCur, format_cents_w(current).c_str());
 			SetWindowTextW(app.ui.edtAccCcy, utf8_to_wide(a.currency).c_str());
 			set_status(app, L"Editing 'Unassigned' bucket - set opening balance & currency, then Add/Update.");
 			return;
 		}
 		SetWindowTextW(app.ui.edtAccName, utf8_to_wide(a.name).c_str());
 		SetWindowTextW(app.ui.edtAccOpen, format_cents_w(a.openingCents).c_str());
+		SetWindowTextW(app.ui.edtAccCur, format_cents_w(current).c_str());
 		SetWindowTextW(app.ui.edtAccCcy, utf8_to_wide(a.currency).c_str());
 		wchar_t st[160]{};
 		swprintf_s(st, L"Editing account '%s' - change fields then Add/Update.", utf8_to_wide(a.name).c_str());
@@ -900,6 +917,46 @@ namespace {
 		return fx_convert_cents(app, e.amountCents, e.currency);
 	}
 
+	// Saldo IDR->targetCcy untuk kebutuhan "current balance" akun.
+	std::int64_t idr_to_currency_cents(const AppRuntime& app, std::int64_t idrCents, const std::string& targetCcy) {
+		std::string cur = targetCcy;
+		for (char& c : cur) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+		if (cur.empty() || cur == "IDR") return idrCents;
+		const auto it = app.fxMicros.find(cur);
+		if (it == app.fxMicros.end() || it->second <= 0) return idrCents;
+		// idrCents * 1e6 / microsPerIdr = foreign cents (kebalikan convert_to_base_cents)
+		return static_cast<std::int64_t>(std::llround(
+			(static_cast<long double>(idrCents) * 1'000'000.0L) / static_cast<long double>(it->second)));
+	}
+
+	// Total arus kas (income - expense) untuk satu akun, dalam currency akun.
+	// accountName kosong = bucket Unassigned (transaksi yang tidak match akun nyata).
+	std::int64_t account_flow_cents(const AppRuntime& app, const std::string& accountName, const std::string& targetCcy) {
+		if (!app.controller) return 0;
+		const std::string wantKey = normalized_key(accountName);
+		const bool wantUnassigned = wantKey.empty();
+		std::int64_t sumIdr = 0;
+		for (const auto& e : app.controller->items()) {
+			if (!e.date.ok()) continue;
+			const std::string eKey = normalized_key(e.account);
+			bool match;
+			if (wantUnassigned) {
+				// Unassigned: akun transaksi tidak cocok dengan akun nyata manapun.
+				match = true;
+				for (const auto& a : app.accounts) {
+					if (!a.name.empty() && normalized_key(a.name) == eKey) { match = false; break; }
+				}
+			}
+			else {
+				match = (eKey == wantKey);
+			}
+			if (!match) continue;
+			const std::int64_t c = fx_base_cents(app, e);
+			sumIdr += is_income(e) ? c : -c;
+		}
+		return idr_to_currency_cents(app, sumIdr, targetCcy);
+	}
+
 	// items dengan amountCents sudah dikonversi ke IDR
 	std::vector<Expense> idr_items(const AppRuntime& app) {
 		std::vector<Expense> out;
@@ -912,6 +969,18 @@ namespace {
 			out.push_back(std::move(c));
 		}
 		return out;
+	}
+
+	// Jatuh tempo berikutnya untuk recurring rule: majukan lastDay per interval
+	// sampai >= today. Return sys_days{} bila rule tidak valid.
+	std::chrono::sys_days rule_next_due(const RecurringRule& r, std::chrono::sys_days today) {
+		if (r.lastDay == std::chrono::sys_days{} || r.avgIntervalDays <= 0.0) return {};
+		const auto step = std::chrono::days{ static_cast<int>(static_cast<double>(
+			std::max(1, static_cast<int>(std::lround(r.avgIntervalDays))))) };
+		auto due = r.lastDay;
+		std::size_t guard = 0;
+		while (due < today && guard++ < 600) due += step;
+		return due;
 	}
 
 	std::vector<Expense> active_scope_items(const AppRuntime& app) {
@@ -1038,65 +1107,72 @@ namespace {
 		const int s4 = (t == 4) ? SW_SHOW : SW_HIDE;
 		const int s5 = (t == 5) ? SW_SHOW : SW_HIDE;
 		const int s6 = (t == 6) ? SW_SHOW : SW_HIDE;
+		const int s7 = (t == 7) ? SW_SHOW : SW_HIDE;
 
-		ShowWindow(app.ui.listExpenses, s0);
-		ShowWindow(app.ui.chartCategory, s0);
+		ShowWindow(app.ui.dashboardPanel, s0);
+		ShowWindow(app.ui.lblRecent, s0);
+		ShowWindow(app.ui.listRecent, s0);
 
-		ShowWindow(app.ui.lblAnomaly, s1);
-		ShowWindow(app.ui.anomalyMode, s1);
-		ShowWindow(app.ui.trendChart, s1);
-		ShowWindow(app.ui.listOutliers, s1);
+		ShowWindow(app.ui.listExpenses, s1);
+		ShowWindow(app.ui.chartCategory, s1);
 
-		ShowWindow(app.ui.listMetrics, s2);
-		ShowWindow(app.ui.paretoChart, s2);
+		ShowWindow(app.ui.lblAnomaly, s2);
+		ShowWindow(app.ui.anomalyMode, s2);
+		ShowWindow(app.ui.trendChart, s2);
+		ShowWindow(app.ui.listOutliers, s2);
 
-		ShowWindow(app.ui.budgetPanel, s3);
-		ShowWindow(app.ui.heatmapPanel, s3);
-		ShowWindow(app.ui.lblBudget, s3);
-		ShowWindow(app.ui.edtBudget, s3);
-		ShowWindow(app.ui.btnSaveBudget, s3);
-		ShowWindow(app.ui.lblCutPct, s3);
-		ShowWindow(app.ui.edtCutPct, s3);
-		ShowWindow(app.ui.lblRecurring, s3);
-		ShowWindow(app.ui.edtRecurring, s3);
-		ShowWindow(app.ui.btnSimApply, s3);
+		ShowWindow(app.ui.listMetrics, s3);
+		ShowWindow(app.ui.paretoChart, s3);
 
-		ShowWindow(app.ui.insightsPanel, s4);
-		ShowWindow(app.ui.lblRecRules, s4);
-		ShowWindow(app.ui.listRecurring, s4);
-		ShowWindow(app.ui.lblDecompOut, s4);
-		ShowWindow(app.ui.listDecomp, s4);
-		ShowWindow(app.ui.lblTagDrift, s4);
-		ShowWindow(app.ui.listTags, s4);
+		ShowWindow(app.ui.budgetPanel, s4);
+		ShowWindow(app.ui.heatmapPanel, s4);
+		ShowWindow(app.ui.lblBudget, s4);
+		ShowWindow(app.ui.edtBudget, s4);
+		ShowWindow(app.ui.btnSaveBudget, s4);
+		ShowWindow(app.ui.lblCutPct, s4);
+		ShowWindow(app.ui.edtCutPct, s4);
+		ShowWindow(app.ui.lblRecurring, s4);
+		ShowWindow(app.ui.edtRecurring, s4);
+		ShowWindow(app.ui.btnSimApply, s4);
 
-		ShowWindow(app.ui.netWorthPanel, s5);
-		ShowWindow(app.ui.chartNetWorth, s5);
-		ShowWindow(app.ui.listAccounts, s5);
-		ShowWindow(app.ui.lblAccName, s5);
-		ShowWindow(app.ui.edtAccName, s5);
-		ShowWindow(app.ui.lblAccOpen, s5);
-		ShowWindow(app.ui.edtAccOpen, s5);
-		ShowWindow(app.ui.lblAccCcy, s5);
-		ShowWindow(app.ui.edtAccCcy, s5);
-		ShowWindow(app.ui.btnAccAdd, s5);
-		ShowWindow(app.ui.btnAccEdit, s5);
-		ShowWindow(app.ui.btnAccDel, s5);
+		ShowWindow(app.ui.insightsPanel, s5);
+		ShowWindow(app.ui.lblRecRules, s5);
+		ShowWindow(app.ui.listRecurring, s5);
+		ShowWindow(app.ui.lblDecompOut, s5);
+		ShowWindow(app.ui.listDecomp, s5);
+		ShowWindow(app.ui.lblTagDrift, s5);
+		ShowWindow(app.ui.listTags, s5);
 
-		ShowWindow(app.ui.lblGoalHdr, s6);
-		ShowWindow(app.ui.listGoals, s6);
-		ShowWindow(app.ui.lblGoalName, s6);
-		ShowWindow(app.ui.edtGoalName, s6);
-		ShowWindow(app.ui.lblGoalTarget, s6);
-		ShowWindow(app.ui.edtGoalTarget, s6);
-		ShowWindow(app.ui.lblGoalSaved, s6);
-		ShowWindow(app.ui.edtGoalSaved, s6);
-		ShowWindow(app.ui.lblGoalDeadline, s6);
-		ShowWindow(app.ui.edtGoalDeadline, s6);
-		ShowWindow(app.ui.btnGoalAdd, s6);
-		ShowWindow(app.ui.btnGoalEdit, s6);
-		ShowWindow(app.ui.btnGoalDel, s6);
-		ShowWindow(app.ui.lblCfHdr, s6);
-		ShowWindow(app.ui.listCashflow, s6);
+		ShowWindow(app.ui.netWorthPanel, s6);
+		ShowWindow(app.ui.chartNetWorth, s6);
+		ShowWindow(app.ui.listAccounts, s6);
+		ShowWindow(app.ui.lblAccName, s6);
+		ShowWindow(app.ui.edtAccName, s6);
+		ShowWindow(app.ui.lblAccOpen, s6);
+		ShowWindow(app.ui.edtAccOpen, s6);
+		ShowWindow(app.ui.lblAccCur, s6);
+		ShowWindow(app.ui.edtAccCur, s6);
+		ShowWindow(app.ui.lblAccCcy, s6);
+		ShowWindow(app.ui.edtAccCcy, s6);
+		ShowWindow(app.ui.btnAccAdd, s6);
+		ShowWindow(app.ui.btnAccEdit, s6);
+		ShowWindow(app.ui.btnAccDel, s6);
+
+		ShowWindow(app.ui.lblGoalHdr, s7);
+		ShowWindow(app.ui.listGoals, s7);
+		ShowWindow(app.ui.lblGoalName, s7);
+		ShowWindow(app.ui.edtGoalName, s7);
+		ShowWindow(app.ui.lblGoalTarget, s7);
+		ShowWindow(app.ui.edtGoalTarget, s7);
+		ShowWindow(app.ui.lblGoalSaved, s7);
+		ShowWindow(app.ui.edtGoalSaved, s7);
+		ShowWindow(app.ui.lblGoalDeadline, s7);
+		ShowWindow(app.ui.edtGoalDeadline, s7);
+		ShowWindow(app.ui.btnGoalAdd, s7);
+		ShowWindow(app.ui.btnGoalEdit, s7);
+		ShowWindow(app.ui.btnGoalDel, s7);
+		ShowWindow(app.ui.lblCfHdr, s7);
+		ShowWindow(app.ui.listCashflow, s7);
 	}
 
 	std::size_t hash_wstr(std::wstring_view s) {
@@ -1356,15 +1432,12 @@ namespace {
 				const auto lastYmd = std::chrono::year_month_day{ r.lastDay };
 				std::wstring lastW = format_date_w(lastYmd);
 				ListView_SetItemText(app.ui.listRecurring, row, 5, lastW.data());
-				const auto step = std::chrono::days{ static_cast<int>(static_cast<double>(std::max(1, static_cast<int>(std::lround(r.avgIntervalDays))))) };
-				// Majukan sampai >= today agar konsisten dengan ringkasan upcoming.
-				const auto todaySd = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
-				auto due = r.lastDay;
-				std::size_t guard = 0;
-				while (due < todaySd && guard++ < 600) due += step;
-				const auto nextYmd = std::chrono::year_month_day{ due };
-				std::wstring nextW = format_date_w(nextYmd);
-				ListView_SetItemText(app.ui.listRecurring, row, 6, nextW.data());
+				const auto due = rule_next_due(r, std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()));
+				if (due != std::chrono::sys_days{}) {
+					const auto nextYmd = std::chrono::year_month_day{ due };
+					std::wstring nextW = format_date_w(nextYmd);
+					ListView_SetItemText(app.ui.listRecurring, row, 6, nextW.data());
+				}
 			}
 		}
 		SendMessageW(app.ui.listRecurring, WM_SETREDRAW, TRUE, 0);
@@ -1511,9 +1584,47 @@ namespace {
 			InvalidateRect(app.ui.listCashflow, nullptr, TRUE);
 		}
 
+		// Tab 0 (Home): 10 transaksi terbaru berdasarkan tanggal (desc)
+		{
+			std::vector<std::size_t> ord(items.size());
+			std::iota(ord.begin(), ord.end(), std::size_t{ 0 });
+			std::sort(ord.begin(), ord.end(), [&](std::size_t a, std::size_t b) {
+				const auto& ea = items[a];
+				const auto& eb = items[b];
+				if (ea.date != eb.date) return ea.date > eb.date;
+				return a > b;
+			});
+			SendMessageW(app.ui.listRecent, WM_SETREDRAW, FALSE, 0);
+			ListView_DeleteAllItems(app.ui.listRecent);
+			const std::size_t nRecent = std::min<std::size_t>(ord.size(), 10);
+			for (std::size_t r = 0; r < nRecent; ++r) {
+				const auto& e = items[ord[r]];
+				const int row = static_cast<int>(r);
+				LVITEMW lvi{};
+				lvi.mask = LVIF_TEXT;
+				lvi.iItem = row;
+				std::wstring dW = format_date_w(e.date);
+				lvi.pszText = dW.data();
+				ListView_InsertItem(app.ui.listRecent, &lvi);
+				std::wstring kW = is_income(e) ? L"Income" : L"Expense";
+				ListView_SetItemText(app.ui.listRecent, row, 1, kW.data());
+				std::wstring cW = entry_category_wide(e);
+				ListView_SetItemText(app.ui.listRecent, row, 2, cW.data());
+				std::wstring aW = format_cents_w(e.amountCents);
+				ListView_SetItemText(app.ui.listRecent, row, 3, aW.data());
+				std::wstring accW = utf8_to_wide(e.account);
+				ListView_SetItemText(app.ui.listRecent, row, 4, accW.empty() ? const_cast<LPWSTR>(L"-") : accW.data());
+				std::wstring descW = utf8_to_wide(e.description);
+				ListView_SetItemText(app.ui.listRecent, row, 5, descW.data());
+			}
+			SendMessageW(app.ui.listRecent, WM_SETREDRAW, TRUE, 0);
+			InvalidateRect(app.ui.listRecent, nullptr, TRUE);
+		}
+
 		refresh_form_completions(app);
 
 		InvalidateRect(app.ui.kpiPanel, nullptr, TRUE);
+		InvalidateRect(app.ui.dashboardPanel, nullptr, TRUE);
 		InvalidateRect(app.ui.chartCategory, nullptr, TRUE);
 		InvalidateRect(app.ui.trendChart, nullptr, TRUE);
 		InvalidateRect(app.ui.paretoChart, nullptr, TRUE);
@@ -1560,12 +1671,8 @@ namespace {
 		std::int64_t total = 0;
 		std::size_t n = 0;
 		for (const auto& r : rules) {
-			if (r.avgIntervalDays <= 0.0) continue;
-			const auto step = std::chrono::days{ static_cast<int>(static_cast<double>(std::max(1, static_cast<int>(std::lround(r.avgIntervalDays))))) };
-			auto due = r.lastDay;
-			std::size_t guard = 0;
-			while (due < today && guard++ < 600) due += step;
-			if (due <= horizon) {
+			const auto due = rule_next_due(r, today);
+			if (due != std::chrono::sys_days{} && due <= horizon) {
 				total += r.avgAmountCents;
 				++n;
 			}
@@ -2192,6 +2299,276 @@ namespace {
 		DeleteDC(mem);
 	}
 
+	// Pendek teks agar muat dalam maxW piksel (dengan ellipsis).
+	std::wstring fit_text_w(HDC hdc, HFONT font, const std::wstring& s, int maxW) {
+		if (maxW <= 0) return L"";
+		HGDIOBJ of = SelectObject(hdc, font);
+		SIZE sz{};
+		GetTextExtentPoint32W(hdc, s.c_str(), static_cast<int>(s.size()), &sz);
+		if (sz.cx <= maxW) { SelectObject(hdc, of); return s; }
+		std::wstring t = s;
+		while (t.size() > 4) {
+			t.pop_back();
+			const std::wstring e = t + L"...";
+			GetTextExtentPoint32W(hdc, e.c_str(), static_cast<int>(e.size()), &sz);
+			if (sz.cx <= maxW) { SelectObject(hdc, of); return e; }
+		}
+		SelectObject(hdc, of);
+		return L"...";
+	}
+
+	void draw_dashboard_panel(HWND hPanel, HDC hdc, const AppRuntime& app) {
+		RECT rc{};
+		GetClientRect(hPanel, &rc);
+		const int w = static_cast<int>(rc.right - rc.left);
+		const int h = static_cast<int>(rc.bottom - rc.top);
+
+		HDC mem = CreateCompatibleDC(hdc);
+		HBITMAP bmp = CreateCompatibleBitmap(hdc, std::max(1, w), std::max(1, h));
+		HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+		HBRUSH brBg = CreateSolidBrush(app.ui.theme.bgCard);
+		FillRect(mem, &rc, brBg);
+		DeleteObject(brBg);
+
+		HPEN borderPen = CreatePen(PS_SOLID, 1, app.ui.theme.border);
+		HGDIOBJ oldPen = SelectObject(mem, borderPen);
+		Rectangle(mem, 0, 0, w, h);
+		SetBkMode(mem, TRANSPARENT);
+
+		const auto today = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
+		const auto todayYmd = std::chrono::year_month_day{ today };
+
+		// ---- Judul ----
+		SelectObject(mem, app.ui.fontBold);
+		SetTextColor(mem, app.ui.theme.textMain);
+		TextOutW(mem, 14, 8, L"Home", 4);
+
+		// ---- Data ringkasan ----
+		std::int64_t nwNow = 0, nwPrev = 0;
+		if (!app.netWorth.series.empty()) {
+			nwNow = app.netWorth.series.back().totalCents;
+			const auto& s = app.netWorth.series;
+			const std::size_t back7 = (s.size() > 7) ? s.size() - 8 : 0;
+			nwPrev = s[back7].totalCents;
+		}
+		std::int64_t mtdExp = 0, mtdInc = 0;
+		if (app.controller) {
+			for (const auto& e : app.controller->items()) {
+				if (!e.date.ok()) continue;
+				const auto ymd = std::chrono::year_month_day{ e.date };
+				if (ymd.year() != todayYmd.year() || ymd.month() != todayYmd.month()) continue;
+				const std::int64_t c = fx_base_cents(app, e);
+				if (is_income(e)) mtdInc += c; else mtdExp += c;
+			}
+		}
+		const double savRate = (mtdInc > 0)
+			? (100.0 * static_cast<double>(mtdInc - mtdExp) / static_cast<double>(mtdInc)) : 0.0;
+
+		wchar_t savBuf[32]{};
+		swprintf_s(savBuf, L"%.1f%%", savRate);
+		const std::int64_t nwDeltaC = nwNow - nwPrev;
+		std::wstring nwDelta = (nwDeltaC == 0) ? L"-"
+			: (nwDeltaC > 0 ? L"+" : L"") + format_cents_w(nwDeltaC) + L" / 7d";
+
+		struct Card { const wchar_t* title; std::wstring value; std::wstring sub; COLORREF col; };
+		Card cards[3] = {
+			{ L"NET WORTH", format_cents_w(nwNow), nwDelta, RGB(37, 99, 235) },
+			{ L"SPEND THIS MONTH", format_cents_w(mtdExp), L"MTD, all accounts", RGB(220, 38, 38) },
+			{ L"SAVINGS RATE", savBuf, L"income - expense", RGB(13, 148, 136) },
+		};
+
+		// ---- Kartu: layout tetap, teks di-clip ----
+		const int cardY = 30;
+		const int cardH = std::clamp(h / 4, 64, 92);
+		const int cardGap = 10;
+		const int cardW = std::max(90, (w - 28 - cardGap * 2) / 3);
+		for (int i = 0; i < 3; ++i) {
+			const int cx = 14 + i * (cardW + cardGap);
+			RECT cardRc{ cx, cardY, cx + cardW, cardY + cardH };
+			HBRUSH brCard = CreateSolidBrush(app.ui.theme.bgApp);
+			FillRect(mem, &cardRc, brCard);
+			DeleteObject(brCard);
+			HPEN cp = CreatePen(PS_SOLID, 1, app.ui.theme.border);
+			HGDIOBJ op = SelectObject(mem, cp);
+			Rectangle(mem, cardRc.left, cardRc.top, cardRc.right, cardRc.bottom);
+			SelectObject(mem, op);
+			DeleteObject(cp);
+
+			SetTextColor(mem, cards[i].col);
+			SelectObject(mem, app.ui.fontBold);
+			TextOutW(mem, cx + 10, cardY + 7, cards[i].title, static_cast<int>(wcslen(cards[i].title)));
+			SetTextColor(mem, app.ui.theme.textMain);
+			SelectObject(mem, app.ui.fontKpi);
+			const std::wstring vFit = fit_text_w(mem, app.ui.fontKpi, cards[i].value, cardW - 20);
+			TextOutW(mem, cx + 10, cardY + cardH - 42, vFit.c_str(), static_cast<int>(vFit.size()));
+			SetTextColor(mem, app.ui.theme.textMuted);
+			SelectObject(mem, app.ui.fontBody);
+			const std::wstring sFit = fit_text_w(mem, app.ui.fontBody, cards[i].sub, cardW - 20);
+			TextOutW(mem, cx + 10, cardY + cardH - 20, sFit.c_str(), static_cast<int>(sFit.size()));
+		}
+
+		// ---- Zona bawah: bills (kiri) + budget health (kanan) ----
+		const int secY = cardY + cardH + 10;
+		const int secH = std::max(0, h - secY - 8);
+		if (secH >= 40) {
+			const int billW = std::clamp(static_cast<int>(w * 0.42), 180, 460);
+			const int budX = 14 + billW + 12;
+			const int budW = std::max(140, w - budX - 14);
+
+			// Upcoming bills <= 14 hari — teks di-clip ke lebar kolom
+			SelectObject(mem, app.ui.fontBold);
+			SetTextColor(mem, app.ui.theme.textMain);
+			TextOutW(mem, 14, secY, L"Upcoming bills (14d)", 20);
+			struct Bill { std::chrono::sys_days due; std::int64_t cents; std::wstring label; };
+			std::vector<Bill> bills;
+			const auto horizon = today + std::chrono::days{ 14 };
+			for (const auto& r : app.snapshot.recurring) {
+				const auto due = rule_next_due(r, today);
+				if (due == std::chrono::sys_days{} || due > horizon) continue;
+				std::wstring label = r.merchant.empty()
+					? std::wstring(category_to_wide(r.ec)) : utf8_to_wide(r.merchant);
+				bills.push_back({ due, r.avgAmountCents, std::move(label) });
+			}
+			std::sort(bills.begin(), bills.end(), [](const Bill& a, const Bill& b) { return a.due < b.due; });
+			int by = secY + 20;
+			const int billRowH = 20;
+			const int billMaxRows = std::max(0, (secY + secH - by) / billRowH);
+			if (bills.empty()) {
+				SelectObject(mem, app.ui.fontBody);
+				SetTextColor(mem, app.ui.theme.textMuted);
+				TextOutW(mem, 14, by, L"No upcoming bills detected.", 27);
+			}
+			else {
+				const std::size_t shown = std::min<std::size_t>(bills.size(), static_cast<std::size_t>(billMaxRows));
+				for (std::size_t i = 0; i < shown; ++i) {
+					const auto& b = bills[i];
+					const auto dy = std::chrono::year_month_day{ b.due };
+					const long daysLeft = static_cast<long>((b.due - today).count());
+					wchar_t when[48]{};
+					if (daysLeft < 0) swprintf_s(when, L"overdue %ldd", -daysLeft);
+					else if (daysLeft == 0) swprintf_s(when, L"today");
+					else swprintf_s(when, L"in %ldd", daysLeft);
+					wchar_t line[320]{};
+					swprintf_s(line, L"%s  %s  -%s  (%s)", format_date_w(dy).c_str(), b.label.c_str(),
+						format_cents_w(b.cents).c_str(), when);
+					SelectObject(mem, app.ui.fontBody);
+					SetTextColor(mem, daysLeft <= 2 ? RGB(220, 38, 38) : app.ui.theme.textMain);
+					const std::wstring fit = fit_text_w(mem, app.ui.fontBody, line, billW - 6);
+					TextOutW(mem, 14, by, fit.c_str(), static_cast<int>(fit.size()));
+					by += billRowH;
+				}
+				if (bills.size() > shown) {
+					SelectObject(mem, app.ui.fontBody);
+					SetTextColor(mem, app.ui.theme.textMuted);
+					wchar_t more[48]{};
+					swprintf_s(more, L"+%zu more", bills.size() - shown);
+					TextOutW(mem, 14, by, more, static_cast<int>(wcslen(more)));
+				}
+			}
+
+			// Budget health — bar di kanan, label di-clip
+			SelectObject(mem, app.ui.fontBold);
+			SetTextColor(mem, app.ui.theme.textMain);
+			TextOutW(mem, budX, secY, L"Budget health", 13);
+			std::int64_t actualByCat[std::size(kCategories)]{};
+			const auto scope = active_scope_items(app);
+			for (const auto& e : scope) {
+				if (!is_expense(e)) continue;
+				const auto idx = static_cast<std::size_t>(e.ec);
+				if (idx < std::size(kCategories)) actualByCat[idx] += e.amountCents;
+			}
+			int warnCount = 0, overCount = 0;
+			for (std::size_t i = 0; i < std::size(kCategories); ++i) {
+				const double r = (app.budgetsCents[i] > 0)
+					? static_cast<double>(actualByCat[i]) / static_cast<double>(app.budgetsCents[i]) : 0.0;
+				if (r >= 1.0) ++overCount; else if (r >= 0.8) ++warnCount;
+			}
+
+			const int budHeaderH = 20;
+			const int warnH = (warnCount + overCount > 0) ? 20 : 0;
+			const int sparkH = (secH >= 120) ? 58 : 0;
+			const int rowsAreaH = secH - budHeaderH - warnH - sparkH - 8;
+			const int rowH = std::clamp(rowsAreaH / 7, 16, 26);
+			const int barW = std::clamp(budW / 4, 60, 140);
+			const int labelMaxW = budW - barW - 14;
+			int ry = secY + budHeaderH;
+			for (std::size_t i = 0; i < std::size(kCategories); ++i) {
+				if (ry + rowH > secY + secH - warnH - sparkH) break;
+				const std::int64_t bgt = app.budgetsCents[i];
+				const double ratio = (bgt > 0) ? static_cast<double>(actualByCat[i]) / static_cast<double>(bgt) : 0.0;
+				wchar_t pct[16]{};
+				swprintf_s(pct, L"%.0f%%", ratio * 100.0);
+				wchar_t line[256]{};
+				swprintf_s(line, L"%s  %s/%s (%s)", kCategories[i],
+					format_cents_w(actualByCat[i]).c_str(), format_cents_w(bgt).c_str(), pct);
+				SelectObject(mem, app.ui.fontBody);
+				SetTextColor(mem, ratio >= 1.0 ? RGB(220, 38, 38) : (ratio >= 0.8 ? RGB(217, 119, 6) : app.ui.theme.textMain));
+				const std::wstring fit = fit_text_w(mem, app.ui.fontBody, line, labelMaxW);
+				TextOutW(mem, budX, ry + 3, fit.c_str(), static_cast<int>(fit.size()));
+				// mini bar di kanan kolom
+				const int barX = budX + budW - barW;
+				RECT track{ barX, ry + 4, barX + barW, ry + 4 + 10 };
+				HBRUSH brT = CreateSolidBrush(RGB(226, 232, 240));
+				FillRect(mem, &track, brT);
+				DeleteObject(brT);
+				const int fillW = static_cast<int>(std::clamp(ratio, 0.0, 1.0) * barW);
+				RECT fill{ track.left, track.top, track.left + fillW, track.bottom };
+				HBRUSH brF = CreateSolidBrush(ratio >= 1.0 ? RGB(220, 38, 38) : (ratio >= 0.8 ? RGB(217, 119, 6) : RGB(13, 148, 136)));
+				FillRect(mem, &fill, brF);
+				DeleteObject(brF);
+				ry += rowH;
+			}
+			if (warnCount + overCount > 0) {
+				SelectObject(mem, app.ui.fontBody);
+				SetTextColor(mem, RGB(217, 119, 6));
+				wchar_t warn[96]{};
+				swprintf_s(warn, L"%d near budget, %d over budget", warnCount, overCount);
+				TextOutW(mem, budX, ry + 2, warn, static_cast<int>(wcslen(warn)));
+			}
+
+			// Sparkline net worth — hanya jika ruang cukup
+			if (sparkH > 0 && app.netWorth.series.size() >= 2) {
+				const int spX = budX;
+				const int spY = secY + secH - sparkH;
+				const int spW = budW;
+				const int spH = sparkH - 16;
+				SelectObject(mem, app.ui.fontBody);
+				SetTextColor(mem, app.ui.theme.textMuted);
+				TextOutW(mem, spX, spY, L"Net worth trend", 15);
+				std::int64_t vMin = app.netWorth.series.front().totalCents;
+				std::int64_t vMax = vMin;
+				for (const auto& p : app.netWorth.series) {
+					vMin = std::min(vMin, p.totalCents);
+					vMax = std::max(vMax, p.totalCents);
+				}
+				const double span = (vMax > vMin) ? static_cast<double>(vMax - vMin) : 1.0;
+				HPEN spPen = CreatePen(PS_SOLID, 2, RGB(37, 99, 235));
+				HGDIOBJ osp = SelectObject(mem, spPen);
+				const std::size_t n = app.netWorth.series.size();
+				const std::size_t step = std::max<std::size_t>(1, n / 120);
+				bool first = true;
+				POINT prev{};
+				for (std::size_t i = 0; i < n; i += step) {
+					const double t = static_cast<double>(i) / static_cast<double>(n - 1);
+					const double v = static_cast<double>(app.netWorth.series[i].totalCents - vMin) / span;
+					POINT pt{ spX + static_cast<int>(t * spW), spY + spH + 12 - 4 - static_cast<int>(v * (spH - 8)) };
+					if (!first) { MoveToEx(mem, prev.x, prev.y, nullptr); LineTo(mem, pt.x, pt.y); }
+					prev = pt; first = false;
+				}
+				SelectObject(mem, osp);
+				DeleteObject(spPen);
+			}
+		}
+
+		SelectObject(mem, oldPen);
+		DeleteObject(borderPen);
+		BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+		SelectObject(mem, oldBmp);
+		DeleteObject(bmp);
+		DeleteDC(mem);
+	}
+
 	void draw_heatmap_and_split(HWND hPanel, HDC hdc, const AppRuntime& app) {
 		RECT rc{};
 		GetClientRect(hPanel, &rc);
@@ -2574,6 +2951,14 @@ namespace {
 		const int iw = std::max(200, static_cast<int>(inner.right - inner.left));
 		const int ih = std::max(120, static_cast<int>(inner.bottom - inner.top));
 
+		// Tab 0: Home — dashboard panel + recent transactions
+		const int dashH = std::max(200, static_cast<int>(ih * 0.62));
+		SetWindowPos(app.ui.dashboardPanel, nullptr, inner.left, inner.top, iw, dashH, SWP_NOZORDER);
+		const int recLblY = inner.top + dashH + 4;
+		SetWindowPos(app.ui.lblRecent, nullptr, inner.left, recLblY, 160, 16, SWP_NOZORDER);
+		SetWindowPos(app.ui.listRecent, nullptr, inner.left, recLblY + 18, iw,
+			std::max(80, static_cast<int>(inner.bottom - recLblY - 18)), SWP_NOZORDER);
+
 		const int chartW = (iw >= 780) ? 360 : 0;
 		const int listW = std::max(220, iw - (chartW > 0 ? chartW + 12 : 0));
 
@@ -2637,20 +3022,23 @@ namespace {
 			SetWindowPos(app.ui.listAccounts, nullptr, inner.left, listTop5, iw, listH5, SWP_NOZORDER);
 			const int fy = inner.bottom - formH5 - 2;
 			int ax = inner.left;
-			SetWindowPos(app.ui.lblAccName, nullptr, ax, fy, 42, 24, SWP_NOZORDER);
-			SetWindowPos(app.ui.edtAccName, nullptr, ax + 44, fy, 140, ctlH, SWP_NOZORDER);
-			ax += 190;
-			SetWindowPos(app.ui.lblAccOpen, nullptr, ax, fy, 52, 24, SWP_NOZORDER);
-			SetWindowPos(app.ui.edtAccOpen, nullptr, ax + 54, fy, 120, ctlH, SWP_NOZORDER);
-			ax += 180;
-			SetWindowPos(app.ui.lblAccCcy, nullptr, ax, fy, 30, 24, SWP_NOZORDER);
-			SetWindowPos(app.ui.edtAccCcy, nullptr, ax + 32, fy, 56, ctlH, SWP_NOZORDER);
-			ax += 94;
-			SetWindowPos(app.ui.btnAccAdd, nullptr, ax, fy, 90, ctlH, SWP_NOZORDER);
-			ax += 96;
-			SetWindowPos(app.ui.btnAccEdit, nullptr, ax, fy, 56, ctlH, SWP_NOZORDER);
-			ax += 62;
-			SetWindowPos(app.ui.btnAccDel, nullptr, ax, fy, 70, ctlH, SWP_NOZORDER);
+			SetWindowPos(app.ui.lblAccName, nullptr, ax, fy, 38, 24, SWP_NOZORDER);
+			SetWindowPos(app.ui.edtAccName, nullptr, ax + 40, fy, 124, ctlH, SWP_NOZORDER);
+			ax += 172;
+			SetWindowPos(app.ui.lblAccOpen, nullptr, ax, fy, 46, 24, SWP_NOZORDER);
+			SetWindowPos(app.ui.edtAccOpen, nullptr, ax + 48, fy, 96, ctlH, SWP_NOZORDER);
+			ax += 152;
+			SetWindowPos(app.ui.lblAccCur, nullptr, ax, fy, 52, 24, SWP_NOZORDER);
+			SetWindowPos(app.ui.edtAccCur, nullptr, ax + 54, fy, 96, ctlH, SWP_NOZORDER);
+			ax += 158;
+			SetWindowPos(app.ui.lblAccCcy, nullptr, ax, fy, 26, 24, SWP_NOZORDER);
+			SetWindowPos(app.ui.edtAccCcy, nullptr, ax + 28, fy, 48, ctlH, SWP_NOZORDER);
+			ax += 82;
+			SetWindowPos(app.ui.btnAccAdd, nullptr, ax, fy, 84, ctlH, SWP_NOZORDER);
+			ax += 90;
+			SetWindowPos(app.ui.btnAccEdit, nullptr, ax, fy, 50, ctlH, SWP_NOZORDER);
+			ax += 56;
+			SetWindowPos(app.ui.btnAccDel, nullptr, ax, fy, 64, ctlH, SWP_NOZORDER);
 		}
 
 		// Tab 6: Planning — goals list + inline form + cash-flow list
@@ -3215,6 +3603,7 @@ namespace {
 
 	constexpr int AUX_ID_OK = 1;
 	constexpr int AUX_ID_CANCEL = 2;
+	constexpr int AUX_ID_FILL = 3;
 	constexpr int AUX_ID_COMBO_BASE = 100;
 	constexpr int AUX_ID_EDIT_BASE = 200;
 
@@ -3253,6 +3642,37 @@ namespace {
 			format_cents_w(sum).c_str(), format_cents_w(remain).c_str(),
 			(remain == 0 && sum > 0) ? L"  (balanced)" : L"");
 		SetWindowTextW(st.sumLbl, buf);
+	}
+
+	// Isi sisa nominal ke baris pertama yang masih kosong/tidak valid.
+	void aux_dlg_fill_rest(AuxDlgState& st) {
+		if (st.mode != AuxDlgMode::Split) return;
+		std::int64_t sum = 0;
+		int firstEmpty = -1;
+		for (int i = 0; i < 4; ++i) {
+			const std::wstring amtW = get_window_text_w(st.edits[i]);
+			const auto b = amtW.find_first_not_of(L" \t");
+			const bool empty = (b == std::wstring::npos);
+			const auto v = empty ? std::nullopt : parse_amount_user(amtW);
+			if (!empty && v && *v > 0.0) {
+				sum += double_to_cents(*v);
+			}
+			else if (firstEmpty < 0) {
+				firstEmpty = i; // kosong atau teks tidak valid -> bisa diisi
+			}
+		}
+		const std::int64_t remain = st.orig.amountCents - sum;
+		if (remain <= 0) {
+			aux_dlg_set_status(st, L"Nothing left to allocate.");
+			return;
+		}
+		if (firstEmpty < 0) {
+			aux_dlg_set_status(st, L"All 4 rows filled - lower an amount first.");
+			return;
+		}
+		SetWindowTextW(st.edits[firstEmpty], format_cents_w(remain).c_str());
+		SetFocus(st.edits[firstEmpty]);
+		aux_dlg_update_sum(st);
 	}
 
 	void aux_dlg_ok(AuxDlgState& st, HWND dlg) {
@@ -3420,11 +3840,21 @@ namespace {
 				y += 30;
 			}
 
-			st->sumLbl = mk_static(L"", 16, y + 2, 330, 20);
-			st->statusLbl = mk_static(L"", 350, y + 2, 200, 20);
-			y += 32;
+			st->sumLbl = mk_static(L"", 16, y + 2, split ? 544 : 330, 20);
+			// Mode Split: status/error di baris sendiri full-width agar tidak
+			// pernah terpotong; mode lain tetap satu baris footer.
+			st->statusLbl = split
+				? mk_static(L"", 16, y + 24, 544, 18)
+				: mk_static(L"", 350, y + 2, 200, 20);
+			y += split ? 48 : 32;
 
 			const int btnY = y + 6;
+			if (split) {
+				HWND btnFill = CreateWindowExW(0, L"BUTTON", L"Fill rest",
+					WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+					204, btnY, 110, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_FILL)), st->hInst, nullptr);
+				SendMessageW(btnFill, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+			}
 			HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
 				split ? 366 : 266, btnY, 92, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_CANCEL)), st->hInst, nullptr);
 			HWND btnOk = CreateWindowExW(0, L"BUTTON", split ? L"Split" : L"Apply",
@@ -3455,6 +3885,7 @@ namespace {
 				aux_dlg_update_sum(*st);
 				return 0;
 			}
+			if (id == AUX_ID_FILL) { aux_dlg_fill_rest(*st); return 0; }
 			if (id == AUX_ID_OK) { aux_dlg_ok(*st, dlg); return 0; }
 			if (id == AUX_ID_CANCEL) { DestroyWindow(dlg); return 0; }
 			return 0;
@@ -3518,10 +3949,10 @@ namespace {
 		st.hInst = hInst;
 		HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"SenMoneyAuxDlg",
 			L"Split transaction", WS_POPUP | WS_CAPTION | WS_SYSMENU,
-			CW_USEDEFAULT, CW_USEDEFAULT, 580, 340, parent, nullptr, hInst, &st);
+			CW_USEDEFAULT, CW_USEDEFAULT, 580, 362, parent, nullptr, hInst, &st);
 		if (!dlg) return std::nullopt;
 		EnableWindow(parent, FALSE);
-		center_on_parent(dlg, parent, 580, 340);
+		center_on_parent(dlg, parent, 580, 362);
 		run_modal_dlg(dlg);
 		EnableWindow(parent, TRUE);
 		SetFocus(parent);
@@ -3585,7 +4016,7 @@ namespace {
 			}
 			};
 
-		if (app.activeTab == 0 && app.ui.chartCategory && IsWindowVisible(app.ui.chartCategory)) {
+		if (app.activeTab == 1 && app.ui.chartCategory && IsWindowVisible(app.ui.chartCategory)) {
 			RECT rc{};
 			GetWindowRect(app.ui.chartCategory, &rc);
 			if (!PtInRect(&rc, ptScreen)) { hide_tip(); return; }
@@ -3854,10 +4285,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
 		ui.tab = make_ctl(hWnd, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, ID_TAB_MAIN, hInst);
 		const wchar_t* tabs[] = {
-			L"Ledger & Chart", L"Trend & Anomaly", L"Breakdown & Pareto",
+			L"Home", L"Ledger & Chart", L"Trend & Anomaly", L"Breakdown & Pareto",
 			L"Budget & What-If", L"Insights", L"Net Worth", L"Planning"
 		};
-		for (int i = 0; i < 7; ++i) {
+		for (int i = 0; i < 8; ++i) {
 			TCITEMW ti{}; ti.mask = TCIF_TEXT; ti.pszText = const_cast<wchar_t*>(tabs[i]);
 			TabCtrl_InsertItem(ui.tab, i, &ti);
 		}
@@ -3961,6 +4392,22 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.edtRecurring = make_ctl(hWnd, L"EDIT", L"0", editStyle, ID_EDT_RECURRING, hInst);
 		ui.btnSimApply = make_ctl(hWnd, L"BUTTON", L"Toggle Sim", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_SIM_APPLY, hInst);
 
+		// Tab 0: Home — dashboard panel + recent transactions
+		ui.dashboardPanel = make_ctl(hWnd, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, ID_PNL_DASH, hInst);
+		ui.lblRecent = make_ctl(hWnd, L"STATIC", L"Recent Transactions", WS_CHILD | WS_VISIBLE, 0, hInst);
+		ui.listRecent = make_ctl(hWnd, WC_LISTVIEWW, L"", lvStyle, ID_LV_RECENT, hInst);
+		ListView_SetExtendedListViewStyle(ui.listRecent, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+		{
+			const wchar_t* rh[] = { L"Date", L"Type", L"Category", L"Amount", L"Account", L"Description" };
+			const int rw[] = { 105, 80, 130, 115, 100, 500 };
+			for (int i = 0; i < 6; ++i) {
+				LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+				col.pszText = const_cast<wchar_t*>(rh[i]); col.cx = rw[i];
+				col.fmt = (i == 3) ? LVCFMT_RIGHT : LVCFMT_LEFT;
+				ListView_InsertColumn(ui.listRecent, i, &col);
+			}
+		}
+
 		// Tab 5: Net Worth
 		ui.netWorthPanel = make_ctl(hWnd, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, ID_PNL_NETWORTH, hInst);
 		ui.chartNetWorth = make_ctl(hWnd, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, ID_PNL_CHART_NW, hInst);
@@ -3980,6 +4427,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.edtAccName = make_ctl(hWnd, L"EDIT", L"", editStyle, ID_EDT_ACC_NAME, hInst);
 		ui.lblAccOpen = make_ctl(hWnd, L"STATIC", L"Opening", WS_CHILD | WS_VISIBLE, 0, hInst);
 		ui.edtAccOpen = make_ctl(hWnd, L"EDIT", L"0", editStyle, ID_EDT_ACC_OPEN, hInst);
+		ui.lblAccCur = make_ctl(hWnd, L"STATIC", L"Current", WS_CHILD | WS_VISIBLE, 0, hInst);
+		ui.edtAccCur = make_ctl(hWnd, L"EDIT", L"", editStyle, ID_EDT_ACC_CUR, hInst);
 		ui.lblAccCcy = make_ctl(hWnd, L"STATIC", L"Ccy", WS_CHILD | WS_VISIBLE, 0, hInst);
 		ui.edtAccCcy = make_ctl(hWnd, L"EDIT", L"IDR", editStyle, ID_EDT_ACC_CCY, hInst);
 		SendMessageW(ui.edtAccCcy, EM_SETLIMITTEXT, 8, 0);
@@ -4049,7 +4498,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			return TRUE;
 			}, reinterpret_cast<LPARAM>(app));
 
-		for (HWND lbl : {ui.lblFilter, ui.lblMonth, ui.lblPreset, ui.lblSearch, ui.lblDateFrom, ui.lblDateTo, ui.lblKind, ui.lblCategory, ui.lblInCat, ui.lblCurrency, ui.lblAccount, ui.lblAmount, ui.lblDate, ui.lblDesc, ui.lblAnomaly, ui.lblRecRules, ui.lblDecompOut, ui.lblTagDrift, ui.lblBudget, ui.lblCutPct, ui.lblRecurring, ui.lblAccName, ui.lblAccOpen, ui.lblAccCcy, ui.lblGoalName, ui.lblGoalTarget, ui.lblGoalSaved, ui.lblGoalDeadline, ui.lblGoalHdr, ui.lblCfHdr}) {
+		for (HWND lbl : {ui.lblFilter, ui.lblMonth, ui.lblPreset, ui.lblSearch, ui.lblDateFrom, ui.lblDateTo, ui.lblKind, ui.lblCategory, ui.lblInCat, ui.lblCurrency, ui.lblAccount, ui.lblAmount, ui.lblDate, ui.lblDesc, ui.lblAnomaly, ui.lblRecRules, ui.lblDecompOut, ui.lblTagDrift, ui.lblBudget, ui.lblCutPct, ui.lblRecurring, ui.lblAccName, ui.lblAccOpen, ui.lblAccCur, ui.lblAccCcy, ui.lblGoalName, ui.lblGoalTarget, ui.lblGoalSaved, ui.lblGoalDeadline, ui.lblGoalHdr, ui.lblCfHdr, ui.lblRecent}) {
 			SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(ui.fontBold), TRUE);
 		}
 
@@ -4119,6 +4568,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			case ID_PNL_INSIGHTS: draw_insights_panel(dis->hwndItem, dis->hDC, *app); return TRUE;
 			case ID_PNL_NETWORTH: draw_networth_header(dis->hwndItem, dis->hDC, *app); return TRUE;
 			case ID_PNL_CHART_NW: draw_networth_chart(dis->hwndItem, dis->hDC, *app); return TRUE;
+			case ID_PNL_DASH:    draw_dashboard_panel(dis->hwndItem, dis->hDC, *app); return TRUE;
 			default: break;
 			}
 		}
@@ -4658,20 +5108,51 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				std::string nameU = wide_to_utf8(name);
 				std::string ccyU = wide_to_utf8(cW);
 
+				// Field "Current": saldo aktual rekening. Bila diisi, opening
+				// balance dihitung mundur = current - total arus kas akun tsb
+				// (dalam currency akun). Kosong = pakai field Opening langsung.
+				std::wstring curW = get_window_text_w(app->ui.edtAccCur);
+				const auto ct = curW.find_first_not_of(L" \t");
+				std::optional<double> curVal;
+				if (ct != std::wstring::npos) {
+					curW = curW.substr(ct, curW.find_last_not_of(L" \t") - ct + 1);
+					double cv = 0.0;
+					bool cOk = false;
+					if (curW.front() == L'-' || curW.front() == L'+') {
+						const double mag = parse_amount_user(std::wstring_view(curW).substr(1)).value_or(-1.0);
+						if (mag >= 0.0) { cv = (curW.front() == L'-') ? -mag : mag; cOk = true; }
+					}
+					else if (const auto pv = parse_amount_user(curW)) { cv = *pv; cOk = true; }
+					if (!cOk || !std::isfinite(cv)) {
+						MessageBoxW(hWnd, L"Invalid current balance.", L"Sen-Money", MB_OK | MB_ICONWARNING);
+						return 0;
+					}
+					curVal = cv;
+				}
+				bool usedCurrent = false;
+				auto resolveOpening = [&](const std::string& effName) -> std::int64_t {
+					if (!curVal) return double_to_cents(ov);
+					usedCurrent = true;
+					return double_to_cents(*curVal) - account_flow_cents(*app, effName, ccyU);
+				};
+
 				// Mode edit: update akun yang sedang dimuat (rename aman).
 				if (app->editingAccount && *app->editingAccount < app->accounts.size()) {
 					auto& a = app->accounts[*app->editingAccount];
 					// Baris nama kosong = bucket "Unassigned" — nama tidak bisa
 					// diganti ("(Unassigned)" di form diabaikan).
 					if (a.name.find_first_not_of(" \t") != std::string::npos) a.name = nameU;
-					a.openingCents = double_to_cents(ov);
+					a.openingCents = resolveOpening(a.name);
 					a.currency = ccyU;
 					app->editingAccount.reset();
 					save_accounts_csv(*app);
 					++app->auxRevision;
 					SetWindowTextW(app->ui.edtAccName, L"");
+					SetWindowTextW(app->ui.edtAccCur, L"");
 					rebuild_workbench(*app);
-					set_status(*app, L"Account updated.");
+					set_status(*app, usedCurrent
+						? L"Account updated (opening back-computed from current balance)."
+						: L"Account updated.");
 					return 0;
 				}
 				app->editingAccount.reset();
@@ -4679,7 +5160,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				bool found = false;
 				for (auto& a : app->accounts) {
 					if (_stricmp(a.name.c_str(), nameU.c_str()) == 0) {
-						a.openingCents = double_to_cents(ov);
+						a.openingCents = resolveOpening(a.name);
 						a.currency = ccyU;
 						found = true;
 						break;
@@ -4693,12 +5174,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					const auto ins = pseudoIt == app->accounts.end() ? app->accounts.end() : pseudoIt;
 					const auto insIdx = static_cast<std::size_t>(std::distance(app->accounts.begin(), ins));
 					if (app->editingAccount && *app->editingAccount >= insIdx) ++(*app->editingAccount);
-					app->accounts.insert(ins, Account{ nameU, ccyU, double_to_cents(ov) });
+					const std::int64_t openCents = resolveOpening(nameU);
+					app->accounts.insert(ins, Account{ nameU, ccyU, openCents });
 				}
 				save_accounts_csv(*app);
 				++app->auxRevision;
 				SetWindowTextW(app->ui.edtAccName, L"");
+				SetWindowTextW(app->ui.edtAccCur, L"");
 				rebuild_workbench(*app);
+				set_status(*app, usedCurrent
+					? L"Account saved (opening back-computed from current balance)."
+					: L"Account saved.");
 				return 0;
 			}
 			if (wmId == ID_BTN_ACC_EDIT) {
