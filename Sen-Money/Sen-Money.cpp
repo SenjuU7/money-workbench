@@ -94,6 +94,7 @@ namespace {
 	constexpr int ID_LV_TAGS = 1041;
 	constexpr int ID_PNL_INSIGHTS = 1042;
 	constexpr int ID_BTN_IMPORT = 1043;
+	constexpr int ID_BTN_RESET = 1061;
 	constexpr int ID_EDT_DATE_FROM = 1044;
 	constexpr int ID_EDT_DATE_TO = 1045;
 	constexpr int ID_PNL_NETWORTH = 1046;
@@ -176,6 +177,7 @@ namespace {
 		HWND btnReload{};
 		HWND btnExport{};
 		HWND btnImport{};
+		HWND btnReset{};
 
 		// Tab 0: Ledger & Chart
 		HWND listExpenses{};
@@ -2367,11 +2369,11 @@ namespace {
 		const int rowB3Y = rowB2Y + ctlH + 6;
 		const int sbw = 64;
 		const int sgap = 6;
-		const int secondaryCount = 6;
+		const int secondaryCount = 7;
 		HWND secondaryBtns[secondaryCount]{
 			app.ui.btnUndo, app.ui.btnRedo,
 			app.ui.btnSave, app.ui.btnReload,
-			app.ui.btnExport, app.ui.btnImport
+			app.ui.btnExport, app.ui.btnImport, app.ui.btnReset
 		};
 		for (int i = 0; i < secondaryCount; ++i) {
 			SetWindowPos(secondaryBtns[i], nullptr, pad + i * (sbw + sgap), rowB3Y, sbw, ctlH, SWP_NOZORDER);
@@ -3011,6 +3013,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.btnReload = make_ctl(hWnd, L"BUTTON", L"Reload", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_RELOAD, hInst);
 		ui.btnExport = make_ctl(hWnd, L"BUTTON", L"Export", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_EXPORT, hInst);
 		ui.btnImport = make_ctl(hWnd, L"BUTTON", L"Import", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_IMPORT, hInst);
+		ui.btnReset = make_ctl(hWnd, L"BUTTON", L"Reset", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_RESET, hInst);
 
 		ui.tab = make_ctl(hWnd, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, ID_TAB_MAIN, hInst);
 		const wchar_t* tabs[] = {
@@ -3554,6 +3557,49 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				if (ok) { app->dirty = false; rebuild_workbench(*app); }
 				MessageBoxW(hWnd, ok ? L"Saved (atomic + .bak) to expenses.csv" : L"Failed to save CSV",
 					L"Sen-Money", ok ? (MB_OK | MB_ICONINFORMATION) : (MB_OK | MB_ICONERROR));
+				return 0;
+			}
+			if (wmId == ID_BTN_RESET) {
+				if (MessageBoxW(hWnd,
+					L"Reset ALL app data?\n\nThis clears transactions, budgets, accounts, goals and FX rates.\n"
+					L"expenses.csv is backed up to .bak first. Transactions can still be restored with Ctrl+Z.",
+					L"Sen-Money", MB_YESNO | MB_ICONWARNING) != IDYES) {
+					return 0;
+				}
+				push_undo_snapshot(*app);
+				app->controller->clearItems();
+				constexpr std::int64_t kDefaultBudgets[7]{ 15000000, 8000000, 5000000, 10000000, 7500000, 9000000, 5000000 };
+				for (int i = 0; i < 7; ++i) app->budgetsCents[i] = kDefaultBudgets[i];
+				app->cashBufferCents = 250000000;
+				app->simActive = false;
+				app->simCutPct = 15.0;
+				app->simRecurringCents = 0;
+				app->accounts.clear();
+				app->goals.clear();
+				app->fxMicros.clear();
+				std::error_code ecFx;
+				std::filesystem::remove(fxrates_csv_path(app->controller->csvPath()), ecFx);
+				app->editingIndex.reset();
+				app->filterSel = 0;
+				SendMessageW(app->ui.filter, CB_SETCURSEL, 0, 0);
+				app->searchQuery.clear();
+				SetWindowTextW(app->ui.search, L"");
+				app->dateFrom.reset();
+				app->dateTo.reset();
+				SetWindowTextW(app->ui.edtFrom, L"");
+				SetWindowTextW(app->ui.edtTo, L"");
+
+				save_with_backup(*app);
+				save_budgets_csv(*app);
+				save_accounts_csv(*app);
+				save_goals_csv(*app);
+				++app->auxRevision;
+				app->lastCsvMtime = read_mtime(app->controller->csvPath());
+				app->dirty = false;
+				sync_month_combo(*app);
+				rebuild_workbench(*app);
+				append_audit_log(app->controller->csvPath(), "RESET", "all data cleared");
+				set_status(*app, L"All data reset — expenses.csv backed up to .bak.");
 				return 0;
 			}
 			if (wmId == ID_BTN_RELOAD) {
