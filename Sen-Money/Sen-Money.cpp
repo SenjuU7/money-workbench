@@ -113,6 +113,7 @@ namespace {
 	constexpr int ID_LV_CASHFLOW = 1070;
 	constexpr int ID_BTN_THEME = 1071;
 	constexpr int ID_EDT_GOAL_SAVEMO = 1072;
+	constexpr int ID_EDT_ACCOUNT_TO = 1073;
 	constexpr int ID_LV_ACCOUNTS = 1048;
 	constexpr int ID_EDT_ACC_NAME = 1049;
 	constexpr int ID_EDT_ACC_OPEN = 1050;
@@ -209,6 +210,8 @@ namespace {
 		HWND currency{};
 		HWND lblAccount{};
 		HWND account{};
+		HWND lblToAcc{};
+		HWND toAccount{};
 		HWND lblAmount{};
 		HWND amount{};
 		HWND lblDate{};
@@ -608,6 +611,7 @@ namespace {
 	}
 
 	std::wstring entry_category_wide(const Expense& e) {
+		if (e.kind == EntryKind::Transfer) return L"Transfer";
 		if (is_income(e)) {
 			const auto ii = static_cast<std::size_t>(e.ic);
 			return std::wstring((ii < std::size(kIncomeCategories)) ? kIncomeCategories[ii] : L"Other");
@@ -772,21 +776,24 @@ namespace {
 		std::size_t inserted = 0;
 		bool added = false;
 		for (const auto& e : app.controller->items()) {
-			std::string acc = e.account;
-			const auto b = acc.find_first_not_of(" \t");
-			if (b == std::string::npos) continue;
-			acc = acc.substr(b, acc.find_last_not_of(" \t") - b + 1);
-			const std::string key = normalized_key(acc);
-			if (key.empty() || !have.insert(key).second) continue;
-			Account a{};
-			a.name = acc;
-			a.currency = e.currency.empty() ? "IDR" : e.currency;
-			a.openingCents = 0;
-			ins = std::next(app.accounts.insert(ins, std::move(a)));
-			// Geser editingAccount bila insert terjadi sebelum posisinya.
-			if (app.editingAccount && *app.editingAccount >= insIdx + inserted) ++(*app.editingAccount);
-			++inserted;
-			added = true;
+			// Scan account sumber DAN accountTo (tujuan transfer).
+			for (const std::string* accPtr : { &e.account, &e.accountTo }) {
+				std::string acc = *accPtr;
+				const auto b = acc.find_first_not_of(" \t");
+				if (b == std::string::npos) continue;
+				acc = acc.substr(b, acc.find_last_not_of(" \t") - b + 1);
+				const std::string key = normalized_key(acc);
+				if (key.empty() || !have.insert(key).second) continue;
+				Account a{};
+				a.name = acc;
+				a.currency = e.currency.empty() ? "IDR" : e.currency;
+				a.openingCents = 0;
+				ins = std::next(app.accounts.insert(ins, std::move(a)));
+				// Geser editingAccount bila insert terjadi sebelum posisinya.
+				if (app.editingAccount && *app.editingAccount >= insIdx + inserted) ++(*app.editingAccount);
+				++inserted;
+				added = true;
+			}
 		}
 		if (added) save_accounts_csv(app);
 	}
@@ -1109,22 +1116,34 @@ namespace {
 		const std::string wantKey = normalized_key(accountName);
 		const bool wantUnassigned = wantKey.empty();
 		std::int64_t sumIdr = 0;
-		for (const auto& e : app.controller->items()) {
-			if (!e.date.ok()) continue;
-			const std::string eKey = normalized_key(e.account);
-			bool match;
+		auto accountMatches = [&](const std::string& txnAcc, bool& isRealMatch) -> bool {
+			const std::string eKey = normalized_key(txnAcc);
+			isRealMatch = false;
 			if (wantUnassigned) {
 				// Unassigned: akun transaksi tidak cocok dengan akun nyata manapun.
-				match = true;
+				bool match = true;
 				for (const auto& a : app.accounts) {
-					if (!a.name.empty() && normalized_key(a.name) == eKey) { match = false; break; }
+					if (!a.name.empty() && normalized_key(a.name) == eKey) { match = false; isRealMatch = true; break; }
 				}
+				return match;
 			}
-			else {
-				match = (eKey == wantKey);
-			}
-			if (!match) continue;
+			isRealMatch = (eKey == wantKey);
+			return isRealMatch;
+		};
+		for (const auto& e : app.controller->items()) {
+			if (!e.date.ok()) continue;
 			const std::int64_t c = fx_base_cents(app, e);
+			if (e.kind == EntryKind::Transfer) {
+				// sisi keluar dari akun sumber
+				bool m1 = false;
+				if (accountMatches(e.account, m1)) sumIdr -= c;
+				// sisi masuk ke akun tujuan (kosong = diabaikan)
+				bool m2 = false;
+				if (!normalized_key(e.accountTo).empty() && accountMatches(e.accountTo, m2)) sumIdr += c;
+				continue;
+			}
+			bool m = false;
+			if (!accountMatches(e.account, m)) continue;
 			sumIdr += is_income(e) ? c : -c;
 		}
 		return idr_to_currency_cents(app, sumIdr, targetCcy);
@@ -1261,7 +1280,7 @@ namespace {
 			}
 		}
 
-		if (foc != app.ui.account) {
+		if (foc != app.ui.account || (app.ui.toAccount && foc != app.ui.toAccount)) {
 			std::unordered_set<std::string> seen;
 			std::vector<std::wstring> items;
 			std::string sig;
@@ -1271,6 +1290,14 @@ namespace {
 				if (seen.insert(e.account).second) {
 					items.push_back(utf8_to_wide(e.account));
 					sig += e.account;
+					sig.push_back('\x1f');
+				}
+			}
+			for (const auto& e : all) {
+				if (e.accountTo.empty()) continue;
+				if (seen.insert(e.accountTo).second) {
+					items.push_back(utf8_to_wide(e.accountTo));
+					sig += e.accountTo;
 					sig.push_back('\x1f');
 				}
 			}
@@ -1284,12 +1311,22 @@ namespace {
 			}
 			if (sig != app.accComplSig) {
 				app.accComplSig = sig;
-				const std::wstring cur = get_window_text_w(app.ui.account);
-				SendMessageW(app.ui.account, CB_RESETCONTENT, 0, 0);
-				for (const auto& s : items) {
-					SendMessageW(app.ui.account, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
+				if (foc != app.ui.account) {
+					const std::wstring cur = get_window_text_w(app.ui.account);
+					SendMessageW(app.ui.account, CB_RESETCONTENT, 0, 0);
+					for (const auto& s : items) {
+						SendMessageW(app.ui.account, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
+					}
+					if (!cur.empty()) SetWindowTextW(app.ui.account, cur.c_str());
 				}
-				if (!cur.empty()) SetWindowTextW(app.ui.account, cur.c_str());
+				if (app.ui.toAccount && foc != app.ui.toAccount) {
+					const std::wstring cur = get_window_text_w(app.ui.toAccount);
+					SendMessageW(app.ui.toAccount, CB_RESETCONTENT, 0, 0);
+					for (const auto& s : items) {
+						SendMessageW(app.ui.toAccount, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
+					}
+					if (!cur.empty()) SetWindowTextW(app.ui.toAccount, cur.c_str());
+				}
 			}
 		}
 	}
@@ -1498,7 +1535,7 @@ namespace {
 			app.filteredItems.push_back(e);
 			const std::int64_t baseC = fx_base_cents(app, e);
 			if (is_income(e)) filteredInc += baseC;
-			else filteredSum += baseC;
+			else if (is_expense(e)) filteredSum += baseC;
 		}
 		app.filteredTotalCents = filteredSum;
 		app.filteredIncomeCents = filteredInc;
@@ -1539,7 +1576,8 @@ namespace {
 			std::wstring dateW = format_date_w(e.date);
 			lvi.pszText = dateW.data();
 			ListView_InsertItem(app.ui.listExpenses, &lvi);
-			ListView_SetItemText(app.ui.listExpenses, row, 1, const_cast<LPWSTR>(is_income(e) ? L"Income" : L"Expense"));
+			ListView_SetItemText(app.ui.listExpenses, row, 1, const_cast<LPWSTR>(
+				e.kind == EntryKind::Transfer ? L"Transfer" : (is_income(e) ? L"Income" : L"Expense")));
 			std::wstring catW = entry_category_wide(e);
 			ListView_SetItemText(app.ui.listExpenses, row, 2, catW.data());
 			std::wstring amtW = format_cents_w(e.amountCents);
@@ -1547,6 +1585,10 @@ namespace {
 			std::wstring curW = utf8_to_wide(e.currency);
 			ListView_SetItemText(app.ui.listExpenses, row, 4, curW.data());
 			std::wstring accW = utf8_to_wide(e.account);
+			if (e.kind == EntryKind::Transfer && !e.accountTo.empty()) {
+				accW += L" \x2192 ";
+				accW += utf8_to_wide(e.accountTo);
+			}
 			ListView_SetItemText(app.ui.listExpenses, row, 5, accW.data());
 			std::wstring descW = utf8_to_wide(e.description);
 			ListView_SetItemText(app.ui.listExpenses, row, 6, descW.data());
@@ -1901,7 +1943,7 @@ namespace {
 				std::wstring dW = format_date_w(e.date);
 				lvi.pszText = dW.data();
 				ListView_InsertItem(app.ui.listRecent, &lvi);
-				std::wstring kW = is_income(e) ? L"Income" : L"Expense";
+				std::wstring kW = e.kind == EntryKind::Transfer ? L"Transfer" : (is_income(e) ? L"Income" : L"Expense");
 				ListView_SetItemText(app.ui.listRecent, row, 1, kW.data());
 				std::wstring cW = entry_category_wide(e);
 				ListView_SetItemText(app.ui.listRecent, row, 2, cW.data());
@@ -1995,7 +2037,7 @@ namespace {
 			for (const auto& e : app.controller->items()) {
 				const std::int64_t bc = fx_base_cents(app, e);
 				if (is_income(e)) incCents += bc;
-				else expCents += bc;
+				else if (is_expense(e)) expCents += bc;
 			}
 		}
 		const std::int64_t netCents = incCents - expCents;
@@ -2741,7 +2783,7 @@ namespace {
 				const auto ymd = std::chrono::year_month_day{ e.date };
 				if (ymd.year() != todayYmd.year() || ymd.month() != todayYmd.month()) continue;
 				const std::int64_t c = fx_base_cents(app, e);
-				if (is_income(e)) mtdInc += c; else mtdExp += c;
+				if (is_income(e)) mtdInc += c; else if (is_expense(e)) mtdExp += c;
 			}
 		}
 		const double savRate = (mtdInc > 0)
@@ -2757,7 +2799,7 @@ namespace {
 			const unsigned tday = static_cast<unsigned>(todayYmd.day());
 			if (app.controller) {
 				for (const auto& e : app.controller->items()) {
-				if (!e.date.ok() || is_income(e)) continue;
+				if (!e.date.ok() || !is_expense(e)) continue;
 				const auto ymd = std::chrono::year_month_day{ e.date };
 				if (static_cast<int>(ymd.year()) != py || static_cast<unsigned>(ymd.month()) != pm) continue;
 					if (static_cast<unsigned>(ymd.day()) > tday) continue;
@@ -3174,7 +3216,7 @@ namespace {
 			for (const auto& e : all) {
 				const std::int64_t bc = fx_base_cents(app, e);
 				if (is_income(e)) incC += bc;
-				else expC += bc;
+				else if (is_expense(e)) expC += bc;
 			}
 			const double rate = (incC > 0) ? (static_cast<double>(incC - expC) / static_cast<double>(incC) * 100.0) : 0.0;
 			wchar_t riskTxt[320]{};
@@ -3319,6 +3361,10 @@ namespace {
 		x += 102;
 		SetWindowPos(app.ui.lblDate, nullptr, x, rowBLblY, 66, 16, SWP_NOZORDER);
 		SetWindowPos(app.ui.date, nullptr, x, rowBCtlY, 96, ctlH, SWP_NOZORDER);
+
+		x += 102;
+		SetWindowPos(app.ui.lblToAcc, nullptr, x, rowBLblY, 30, 16, SWP_NOZORDER);
+		SetWindowPos(app.ui.toAccount, nullptr, x, rowBCtlY, 96, ctlH, SWP_NOZORDER);
 
 		// Row B2: keterangan + tombol primer
 		const int rowB2Y = rowBCtlY + ctlH + 8;
@@ -3527,6 +3573,7 @@ namespace {
 	}
 
 	std::string category_name_utf8(const Expense& e) {
+		if (e.kind == EntryKind::Transfer) return "Transfer";
 		if (is_income(e)) {
 			const auto ii = static_cast<std::size_t>(e.ic);
 			return wide_to_utf8((ii < std::size(kIncomeCategories)) ? kIncomeCategories[ii] : L"Other");
@@ -3569,25 +3616,27 @@ namespace {
 			for (std::size_t i = 0; i < items.size(); ++i) {
 				const auto& e = items[i];
 				out << "  {\"date\":\"" << format_date_iso_w(e.date) << "\","
-					<< "\"kind\":\"" << (is_income(e) ? "income" : "expense") << "\","
+					<< "\"kind\":\"" << (e.kind == EntryKind::Transfer ? "transfer" : (is_income(e) ? "income" : "expense")) << "\","
 					<< "\"category\":\"" << category_name_utf8(e) << "\","
 					<< "\"amount\":" << cents_to_double(e.amountCents) << ","
 					<< "\"currency\":\"" << json_escape(e.currency) << "\","
 					<< "\"account\":\"" << json_escape(e.account) << "\","
+					<< "\"to_account\":\"" << json_escape(e.accountTo) << "\","
 					<< "\"description\":\"" << json_escape(e.description) << "\"}"
 					<< (i + 1 < items.size() ? "," : "") << "\n";
 			}
 			out << "]\n";
 		}
 		else {
-			out << "date,kind,category,amount,currency,account,description\n";
+			out << "date,kind,category,amount,currency,account,to_account,description\n";
 			for (const auto& e : items) {
 				out << format_date_iso_w(e.date) << ','
-					<< (is_income(e) ? "income" : "expense") << ','
+					<< (e.kind == EntryKind::Transfer ? "transfer" : (is_income(e) ? "income" : "expense")) << ','
 					<< category_name_utf8(e) << ','
 					<< cents_to_double(e.amountCents) << ','
 					<< json_escape(e.currency) << ','
-					<< json_escape(e.account) << ',';
+					<< json_escape(e.account) << ','
+					<< json_escape(e.accountTo) << ',';
 				// CSV-escape description
 				const std::string d = e.description;
 				const bool needQ = d.find_first_of(",\"\r\n") != std::string::npos;
@@ -3723,7 +3772,7 @@ namespace {
 				incC += bc;
 				if (e.date.ok()) monthly[{ static_cast<int>(e.date.year()), static_cast<unsigned>(e.date.month()) }].first += bc;
 			}
-			else {
+			else if (is_expense(e)) {
 				expC += bc;
 				catCents[static_cast<std::size_t>(e.ec)] += bc;
 				if (e.date.ok()) monthly[{ static_cast<int>(e.date.year()), static_cast<unsigned>(e.date.month()) }].second += bc;
@@ -3858,6 +3907,7 @@ namespace {
 		std::string desc{};
 		std::string currency{ "IDR" };
 		std::string account{};
+		std::string accountTo{};
 	};
 
 	struct FormResult {
@@ -3870,14 +3920,23 @@ namespace {
 		FormResult r;
 		const int kindSel = static_cast<int>(SendMessageW(app.ui.kind, CB_GETCURSEL, 0, 0));
 		const bool isInc = (kindSel == 1);
+		const bool isXfer = (kindSel == 2);
 
+		int sel = 0;
+		if (!isXfer) {
 		HWND catCtl = isInc ? app.ui.inCat : app.ui.category;
-		const int sel = static_cast<int>(SendMessageW(catCtl, CB_GETCURSEL, 0, 0));
+		sel = static_cast<int>(SendMessageW(catCtl, CB_GETCURSEL, 0, 0));
 		const int catCount = isInc ? static_cast<int>(std::size(kIncomeCategories))
 			: static_cast<int>(std::size(kCategories));
 		if (sel < 0 || sel >= catCount) {
 			r.error = isInc ? L"Pick an income category first." : L"Pick a category first.";
 			r.focusCtl = catCtl;
+			return r;
+		}
+		}
+		if (isXfer && normalized_key(wide_to_utf8(get_window_text_w(app.ui.toAccount))).empty()) {
+			r.error = L"Pick or type a destination account for the transfer.";
+			r.focusCtl = app.ui.toAccount;
 			return r;
 		}
 		const std::wstring amtW = get_window_text_w(app.ui.amount);
@@ -3894,7 +3953,7 @@ namespace {
 			return r;
 		}
 		FormInput fi{};
-		fi.kind = isInc ? EntryKind::Income : EntryKind::Expense;
+		fi.kind = isXfer ? EntryKind::Transfer : (isInc ? EntryKind::Income : EntryKind::Expense);
 		fi.catIndex = sel;
 		fi.cents = double_to_cents(*amount);
 		fi.date = *dt;
@@ -3904,6 +3963,7 @@ namespace {
 		if (fi.currency.empty()) fi.currency = "IDR";
 		for (char& c : fi.currency) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
 		fi.account = wide_to_utf8(get_window_text_w(app.ui.account));
+		fi.accountTo = isXfer ? wide_to_utf8(get_window_text_w(app.ui.toAccount)) : std::string{};
 		r.fi = fi;
 		return r;
 	}
@@ -3916,8 +3976,12 @@ namespace {
 		e.description = fi.desc;
 		e.currency = fi.currency;
 		e.account = fi.account;
+		e.accountTo = fi.accountTo;
 		if (fi.kind == EntryKind::Income) {
 			e.ic = static_cast<IncomeCategory>(std::clamp(fi.catIndex, 0, static_cast<int>(std::size(kIncomeCategories)) - 1));
+			e.ec = ExpenseCategory::Miscellaneous;
+		}
+		else if (fi.kind == EntryKind::Transfer) {
 			e.ec = ExpenseCategory::Miscellaneous;
 		}
 		else {
@@ -3926,26 +3990,30 @@ namespace {
 		return e;
 	}
 
-	void set_form_kind_visibility(AppRuntime& app, bool income) {
-		ShowWindow(app.ui.category, income ? SW_HIDE : SW_SHOW);
-		ShowWindow(app.ui.lblCategory, income ? SW_HIDE : SW_SHOW);
-		ShowWindow(app.ui.inCat, income ? SW_SHOW : SW_HIDE);
-		ShowWindow(app.ui.lblInCat, income ? SW_SHOW : SW_HIDE);
+	void set_form_kind_visibility(AppRuntime& app, int kindSel) {
+		const bool inc = (kindSel == 1);
+		const bool xfer = (kindSel == 2);
+		ShowWindow(app.ui.category, (inc || xfer) ? SW_HIDE : SW_SHOW);
+		ShowWindow(app.ui.lblCategory, (inc || xfer) ? SW_HIDE : SW_SHOW);
+		ShowWindow(app.ui.inCat, inc ? SW_SHOW : SW_HIDE);
+		ShowWindow(app.ui.lblInCat, inc ? SW_SHOW : SW_HIDE);
+		ShowWindow(app.ui.toAccount, xfer ? SW_SHOW : SW_HIDE);
+		ShowWindow(app.ui.lblToAcc, xfer ? SW_SHOW : SW_HIDE);
 	}
 
 	void begin_edit_row(AppRuntime& app, std::size_t realIdx) {
 		if (!app.controller || realIdx >= app.controller->items().size()) return;
 		const auto& e = app.controller->items()[realIdx];
 		app.editingIndex = realIdx;
-		const bool inc = is_income(e);
-		SendMessageW(app.ui.kind, CB_SETCURSEL, inc ? 1 : 0, 0);
-		set_form_kind_visibility(app, inc);
-		if (inc) {
+		const int kindSel = e.kind == EntryKind::Transfer ? 2 : (is_income(e) ? 1 : 0);
+		SendMessageW(app.ui.kind, CB_SETCURSEL, static_cast<WPARAM>(kindSel), 0);
+		set_form_kind_visibility(app, kindSel);
+		if (e.kind == EntryKind::Income) {
 			const auto ii = static_cast<int>(e.ic);
 			SendMessageW(app.ui.inCat, CB_SETCURSEL,
 				static_cast<WPARAM>(std::clamp(ii, 0, static_cast<int>(std::size(kIncomeCategories)) - 1)), 0);
 		}
-		else {
+		else if (e.kind != EntryKind::Transfer) {
 			SendMessageW(app.ui.category, CB_SETCURSEL, static_cast<WPARAM>(e.ec), 0);
 		}
 		SetWindowTextW(app.ui.amount, format_cents_w(e.amountCents).c_str());
@@ -3953,6 +4021,7 @@ namespace {
 		SetWindowTextW(app.ui.desc, utf8_to_wide(e.description).c_str());
 		SetWindowTextW(app.ui.currency, utf8_to_wide(e.currency).c_str());
 		SetWindowTextW(app.ui.account, utf8_to_wide(e.account).c_str());
+		SetWindowTextW(app.ui.toAccount, utf8_to_wide(e.accountTo).c_str());
 	}
 
 	// Index real (controller) dari semua baris listview yang terseleksi, urut ascending.
@@ -4525,7 +4594,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 			}
 			if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
 				(msg.hwnd == g_app.ui.desc || msg.hwnd == g_app.ui.amount ||
-					msg.hwnd == g_app.ui.account || msg.hwnd == g_app.ui.date ||
+					msg.hwnd == g_app.ui.account || msg.hwnd == g_app.ui.toAccount ||
+					msg.hwnd == g_app.ui.date ||
 					msg.hwnd == g_app.ui.currency)) {
 				const int cmd = g_app.editingIndex.has_value() ? ID_BTN_UPDATE : ID_BTN_ADD;
 				SendMessageW(GetAncestor(msg.hwnd, GA_ROOT), WM_COMMAND, MAKEWPARAM(cmd, BN_CLICKED), 0);
@@ -4659,6 +4729,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.kind = make_ctl(hWnd, L"COMBOBOX", nullptr, comboStyle, ID_CMB_KIND, hInst);
 		SendMessageW(ui.kind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Expense"));
 		SendMessageW(ui.kind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Income"));
+		SendMessageW(ui.kind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Transfer"));
 		SendMessageW(ui.kind, CB_SETCURSEL, 0, 0);
 
 		ui.lblCategory = make_ctl(hWnd, L"STATIC", L"Category", WS_CHILD | WS_VISIBLE, 0, hInst);
@@ -4678,6 +4749,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.lblAccount = make_ctl(hWnd, L"STATIC", L"Account", WS_CHILD | WS_VISIBLE, 0, hInst);
 		ui.account = make_ctl(hWnd, L"COMBOBOX", nullptr, editableComboStyle, ID_EDT_ACCOUNT, hInst);
 		SendMessageW(ui.account, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"e.g. BCA, Cash"));
+
+		ui.lblToAcc = make_ctl(hWnd, L"STATIC", L"To", WS_CHILD, 0, hInst);
+		ui.toAccount = make_ctl(hWnd, L"COMBOBOX", nullptr, (editableComboStyle & ~static_cast<DWORD>(WS_VISIBLE)), ID_EDT_ACCOUNT_TO, hInst);
+		SendMessageW(ui.toAccount, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"destination account"));
 
 		ui.lblAmount = make_ctl(hWnd, L"STATIC", L"Amount", WS_CHILD | WS_VISIBLE, 0, hInst);
 		ui.amount = make_ctl(hWnd, L"EDIT", L"25000", editStyle, ID_EDT_AMOUNT, hInst);
@@ -4923,7 +4998,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			return TRUE;
 			}, reinterpret_cast<LPARAM>(app));
 
-		for (HWND lbl : {ui.lblFilter, ui.lblMonth, ui.lblPreset, ui.lblSearch, ui.lblDateFrom, ui.lblDateTo, ui.lblKind, ui.lblCategory, ui.lblInCat, ui.lblCurrency, ui.lblAccount, ui.lblAmount, ui.lblDate, ui.lblDesc, ui.lblAnomaly, ui.lblRecRules, ui.lblDecompOut, ui.lblTagDrift, ui.lblBudget, ui.lblCutPct, ui.lblRecurring, ui.lblAccName, ui.lblAccOpen, ui.lblAccCur, ui.lblAccCcy, ui.lblGoalName, ui.lblGoalTarget, ui.lblGoalSaved, ui.lblGoalDeadline, ui.lblGoalSaveMo, ui.lblGoalHdr, ui.lblCfHdr, ui.lblRecent}) {
+		for (HWND lbl : {ui.lblFilter, ui.lblMonth, ui.lblPreset, ui.lblSearch, ui.lblDateFrom, ui.lblDateTo, ui.lblKind, ui.lblCategory, ui.lblInCat, ui.lblCurrency, ui.lblAccount, ui.lblToAcc, ui.lblAmount, ui.lblDate, ui.lblDesc, ui.lblAnomaly, ui.lblRecRules, ui.lblDecompOut, ui.lblTagDrift, ui.lblBudget, ui.lblCutPct, ui.lblRecurring, ui.lblAccName, ui.lblAccOpen, ui.lblAccCur, ui.lblAccCcy, ui.lblGoalName, ui.lblGoalTarget, ui.lblGoalSaved, ui.lblGoalDeadline, ui.lblGoalSaveMo, ui.lblGoalHdr, ui.lblCfHdr, ui.lblRecent}) {
 			SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(ui.fontBold), TRUE);
 		}
 
@@ -5140,7 +5215,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			}
 			if (wmId == ID_CMB_KIND && wmCode == CBN_SELCHANGE) {
 				const int s = static_cast<int>(SendMessageW(app->ui.kind, CB_GETCURSEL, 0, 0));
-				set_form_kind_visibility(*app, s == 1);
+				set_form_kind_visibility(*app, s);
 				return 0;
 			}
 			if (wmId == ID_CMB_CATEGORY && wmCode == CBN_SELCHANGE) {
@@ -5266,6 +5341,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				}
 				const std::size_t realIdx = idxs.front();
 				const Expense orig = app->controller->items()[realIdx];
+				if (orig.kind == EntryKind::Transfer) {
+					set_status(*app, L"Transfers cannot be split - edit the row instead.");
+					return 0;
+				}
 				auto parts = show_split_dialog(hWnd, orig);
 				if (parts && parts->size() >= 2) {
 					push_undo_snapshot(*app);
@@ -5299,14 +5378,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			if (wmId == IDM_CTX_SETCAT) {
 				const auto idxs = selected_real_indices(*app);
 				if (idxs.empty()) return 0;
-				const bool inc = is_income(app->controller->items()[idxs.front()]);
+				const bool inc = app->controller->items()[idxs.front()].kind == EntryKind::Income;
 				const int ci = show_category_dialog(hWnd, inc, idxs.size());
 				if (ci < 0) return 0;
 				push_undo_snapshot(*app);
 				std::size_t changed = 0;
 				for (const auto idx : idxs) {
 					Expense e = app->controller->items()[idx];
-					if (is_income(e) != inc) continue; // hanya baris sejenis
+					// hanya baris sejenis — transfer tidak punya kategori expense/income
+					if ((inc && e.kind != EntryKind::Income) || (!inc && e.kind != EntryKind::Expense)) continue;
 					if (inc) {
 						e.ic = static_cast<IncomeCategory>(std::clamp(ci, 0, static_cast<int>(std::size(kIncomeCategories)) - 1));
 						e.ec = ExpenseCategory::Miscellaneous;
@@ -5339,7 +5419,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					if (std::find(names.begin(), names.end(), w) == names.end()) names.push_back(w);
 				};
 				for (const auto& a : app->accounts) pushName(a.name);
-				for (const auto& e : app->controller->items()) pushName(e.account);
+				for (const auto& e : app->controller->items()) { pushName(e.account); pushName(e.accountTo); }
 				std::sort(names.begin(), names.end(),
 					[](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
 				auto res = show_setaccount_dialog(hWnd, names, idxs.size());

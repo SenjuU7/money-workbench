@@ -28,7 +28,8 @@ export enum class IncomeCategory {
 
 export enum class EntryKind {
 	Expense,
-	Income
+	Income,
+	Transfer // pemindahan dana antar akun; account=from, accountTo=to
 };
 
 export struct Expense {
@@ -40,6 +41,7 @@ export struct Expense {
 	IncomeCategory ic{ IncomeCategory::Other };
 	std::string currency{ "IDR" };
 	std::string account{};
+	std::string accountTo{}; // hanya untuk EntryKind::Transfer
 };
 
 export struct Account {

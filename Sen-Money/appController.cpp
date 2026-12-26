@@ -76,12 +76,15 @@ namespace {
 	}
 
 	std::string_view kind_to_sv(EntryKind k) noexcept {
-		return (k == EntryKind::Income) ? "income" : "expense";
+		if (k == EntryKind::Income) return "income";
+		if (k == EntryKind::Transfer) return "transfer";
+		return "expense";
 	}
 
 	EntryKind parse_kind(std::string_view sv) noexcept {
 		sv = trim_ws(sv);
 		if (sv == "income" || sv == "Income") return EntryKind::Income;
+		if (sv == "transfer" || sv == "Transfer") return EntryKind::Transfer;
 		return EntryKind::Expense;
 	}
 
@@ -270,7 +273,7 @@ bool AppController::addExpense(Expense expense) {
 	if (expense.kind == EntryKind::Expense && !category_is_valid(expense.ec)) {
 		return false;
 	}
-	if (expense.kind == EntryKind::Income && expense.currency.empty()) {
+	if (expense.kind != EntryKind::Expense && expense.currency.empty()) {
 		expense.currency = "IDR";
 	}
 	items_.push_back(std::move(expense));
@@ -362,10 +365,13 @@ bool AppController::loadExpenses() {
 
 	std::string line;
 	bool first_line = true;
+	bool newSchema = false; // header punya kolom to_account
 	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
 		if (first_line) {
 			first_line = false;
 			if (line.starts_with("date,")) {
+				newSchema = line.find("to_account") != std::string::npos;
 				continue;
 			}
 		}
@@ -376,9 +382,14 @@ bool AppController::loadExpenses() {
 		auto cols = split_csv_simple(line);
 		Expense e{};
 		if (cols.size() >= 7) {
-			// New schema: date,kind,category,amount,currency,account,description
+			// Schema: date,kind,category,amount,currency,account[,to_account,]description
+			// newSchema: cols[6]=to_account, cols[7+]=description
+			// oldSchema: cols[6+]=description (bisa multi-kolom karena koma)
 			e.kind = parse_kind(cols[1]);
-			if (e.kind == EntryKind::Income) {
+			if (e.kind == EntryKind::Transfer) {
+				e.ec = ExpenseCategory::Miscellaneous;
+			}
+			else if (e.kind == EntryKind::Income) {
 				auto ic = parse_income_category(cols[2]);
 				if (!ic) continue;
 				e.ic = *ic;
@@ -397,9 +408,13 @@ bool AppController::loadExpenses() {
 			e.currency = std::string(trim_ws(cols[4]));
 			if (e.currency.empty()) e.currency = "IDR";
 			e.account = std::string(trim_ws(cols[5]));
-			if (cols.size() > 6) {
-				e.description = cols[6];
-				for (std::size_t c = 7; c < cols.size(); ++c) {
+			const std::size_t descStart = newSchema ? 7 : 6;
+			if (newSchema && cols.size() > 6) {
+				e.accountTo = std::string(trim_ws(cols[6]));
+			}
+			if (cols.size() > descStart) {
+				e.description = cols[descStart];
+				for (std::size_t c = descStart + 1; c < cols.size(); ++c) {
 					e.description += ',';
 					e.description += cols[c];
 				}
@@ -452,7 +467,8 @@ int AppController::importExpenses(const std::filesystem::path& csv_path) {
 	if (!in.is_open()) return -1;
 
 	struct ColMap {
-		int date{ 0 }, kind{ -1 }, cat{ 2 }, amount{ 3 }, currency{ 4 }, account{ 5 }, desc{ 6 };
+		int date{ 0 }, kind{ -1 }, cat{ 2 }, amount{ 3 }, currency{ 4 }, account{ 5 },
+			toAccount{ -1 }, desc{ 6 };
 		bool headerMode{ false };
 	};
 
@@ -467,6 +483,7 @@ int AppController::importExpenses(const std::filesystem::path& csv_path) {
 	};
 
 	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
 		if (trim_ws(line).empty()) continue;
 		auto cols = split_csv_simple(line);
 		if (cols.empty()) continue;
@@ -482,6 +499,7 @@ int AppController::importExpenses(const std::filesystem::path& csv_path) {
 				cm.amount = find_header_col(cols, { "amount", "nominal", "total", "value", "sum" });
 				cm.currency = find_header_col(cols, { "currency", "ccy", "currency_code", "curr" });
 				cm.account = find_header_col(cols, { "account", "rekening", "acc", "wallet", "bank" });
+				cm.toAccount = find_header_col(cols, { "to_account", "to", "destination", "tujuan", "account_to" });
 				cm.desc = find_header_col(cols, { "description", "desc", "note", "notes", "memo", "keterangan" });
 				if (cm.cat < 0) cm.cat = find_header_col(cols, { "category", "kategori", "cat" });
 				if (cm.amount < 0) cm.amount = 3;
@@ -491,6 +509,7 @@ int AppController::importExpenses(const std::filesystem::path& csv_path) {
 		}
 
 		const bool posNew = (!cm.headerMode && cols.size() >= 7);
+		const bool posHasTo = (!cm.headerMode && cols.size() >= 8);
 		const int amtCol = cm.headerMode ? cm.amount : (posNew ? 3 : 2);
 		const int dateCol = cm.headerMode ? cm.date : 0;
 
@@ -504,8 +523,15 @@ int AppController::importExpenses(const std::filesystem::path& csv_path) {
 		if (posNew) {
 			e.kind = parse_kind(cols[1]);
 		}
+		if (cm.headerMode && cm.kind >= 0) {
+			e.kind = parse_kind(field_at(cols, cm.kind));
+		}
 
 		if (cm.headerMode) {
+			if (e.kind == EntryKind::Transfer) {
+				e.ec = ExpenseCategory::Miscellaneous;
+			}
+			else {
 			const auto catSv = field_at(cols, cm.cat);
 			if (e.kind == EntryKind::Income) {
 				auto ic = parse_income_category(catSv);
@@ -532,12 +558,17 @@ int AppController::importExpenses(const std::filesystem::path& csv_path) {
 			const auto cur = trim_ws(field_at(cols, cm.currency));
 			e.currency = cur.empty() ? std::string("IDR") : std::string(cur);
 			e.account = std::string(trim_ws(field_at(cols, cm.account)));
+			if (cm.toAccount >= 0) e.accountTo = std::string(trim_ws(field_at(cols, cm.toAccount)));
 			e.description = std::string(trim_ws(field_at(cols, cm.desc)));
+			}
 		}
 		else {
 			// positional schemas
 			if (cols.size() >= 7) {
-				if (e.kind == EntryKind::Income) {
+				if (e.kind == EntryKind::Transfer) {
+					e.ec = ExpenseCategory::Miscellaneous;
+				}
+				else if (e.kind == EntryKind::Income) {
 					auto ic = parse_income_category(cols[2]);
 					if (!ic) continue;
 					e.ic = *ic;
@@ -551,10 +582,20 @@ int AppController::importExpenses(const std::filesystem::path& csv_path) {
 				e.currency = std::string(trim_ws(cols[4]));
 				if (e.currency.empty()) e.currency = "IDR";
 				e.account = std::string(trim_ws(cols[5]));
-				e.description = cols[6];
-				for (std::size_t c = 7; c < cols.size(); ++c) {
-					e.description += ',';
-					e.description += cols[c];
+				if (posHasTo) {
+					e.accountTo = std::string(trim_ws(cols[6]));
+					e.description = cols[7];
+					for (std::size_t c = 8; c < cols.size(); ++c) {
+						e.description += ',';
+						e.description += cols[c];
+					}
+				}
+				else {
+					e.description = cols[6];
+					for (std::size_t c = 7; c < cols.size(); ++c) {
+						e.description += ',';
+						e.description += cols[c];
+					}
 				}
 			}
 			else if (cols.size() >= 4) {
@@ -592,7 +633,7 @@ bool AppController::saveExpenses() const {
 		if (!out.is_open()) {
 			return false;
 		}
-		out << "date,kind,category,amount,currency,account,description\n";
+		out << "date,kind,category,amount,currency,account,to_account,description\n";
 		for (const auto& e : items_) {
 			out << format_date_iso(e.date) << ','
 				<< kind_to_sv(e.kind) << ',';
@@ -606,6 +647,7 @@ bool AppController::saveExpenses() const {
 				<< format_cents_csv(e.amountCents) << ','
 				<< escape_csv(e.currency) << ','
 				<< escape_csv(e.account) << ','
+				<< escape_csv(e.accountTo) << ','
 				<< escape_csv(e.description) << '\n';
 		}
 		out.flush();

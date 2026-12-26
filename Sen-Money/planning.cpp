@@ -87,9 +87,22 @@ NetWorthResult compute_net_worth(
 		if (!haveTxn || d < earliest) earliest = d;
 		if (d > latest) latest = d;
 		haveTxn = true;
-		const std::int64_t signedCents = is_income(e) ? e.amountCents : -e.amountCents;
 		const auto it = accIdx.find(normalized_key(e.account));
-		flows.push_back(Flow{ d, signedCents, (it == accIdx.end()) ? kUnassigned : it->second });
+		const std::size_t srcSlot = (it == accIdx.end()) ? kUnassigned : it->second;
+		if (e.kind == EntryKind::Transfer) {
+			// Transfer: keluar dari akun sumber, masuk ke akun tujuan.
+			// accountTo kosong/tak dikenal -> bucket Unassigned (konsisten
+			// dengan akun sumber yang tak match).
+			const auto itTo = accIdx.find(normalized_key(e.accountTo));
+			const std::size_t dstSlot = (itTo == accIdx.end()) ? kUnassigned : itTo->second;
+			if (dstSlot != srcSlot) {
+				flows.push_back(Flow{ d, -e.amountCents, srcSlot });
+				flows.push_back(Flow{ d, e.amountCents, dstSlot });
+			}
+			continue;
+		}
+		const std::int64_t signedCents = is_income(e) ? e.amountCents : -e.amountCents;
+		flows.push_back(Flow{ d, signedCents, srcSlot });
 	}
 
 	// saldo per akun per hari: map<day, vector<delta per bucket>>
@@ -136,6 +149,8 @@ NetWorthResult compute_net_worth(
 		std::size_t cnt = 0;
 		for (const auto& e : items) {
 			if (e.date.ok() && normalized_key(e.account) == normalized_key(real[i].name)) ++cnt;
+			else if (e.kind == EntryKind::Transfer && e.date.ok()
+				&& normalized_key(e.accountTo) == normalized_key(real[i].name)) ++cnt;
 		}
 		res.accounts.push_back(AccountBalance{
 			.name = real[i].name,
@@ -148,7 +163,11 @@ NetWorthResult compute_net_worth(
 		std::size_t cnt = 0;
 		for (const auto& e : items) {
 			if (!e.date.ok()) continue;
-			if (accIdx.find(normalized_key(e.account)) == accIdx.end()) ++cnt;
+			const bool srcUn = accIdx.find(normalized_key(e.account)) == accIdx.end();
+			const bool dstUn = e.kind == EntryKind::Transfer
+				&& !normalized_key(e.accountTo).empty()
+				&& accIdx.find(normalized_key(e.accountTo)) == accIdx.end();
+			if (srcUn || dstUn) ++cnt;
 		}
 		res.accounts.push_back(AccountBalance{
 			.name = "Unassigned",
@@ -181,7 +200,7 @@ GoalEvaluation evaluate_goal(
 	// net per bulan kalender
 	std::map<int, std::int64_t> monthNet; // key = year*12 + (month-1)
 	for (const auto& e : items) {
-		if (!e.date.ok()) continue;
+		if (!e.date.ok() || e.kind == EntryKind::Transfer) continue;
 		const int key = static_cast<int>(e.date.year()) * 12 + static_cast<unsigned>(e.date.month()) - 1;
 		monthNet[key] += is_income(e) ? e.amountCents : -e.amountCents;
 	}

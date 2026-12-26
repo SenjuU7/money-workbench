@@ -142,7 +142,7 @@ std::vector<DuplicateAlert> detect_duplicates(std::span<const Expense> items) {
 		if (!items[i].date.ok()) continue;
 		const int catKey = (items[i].kind == EntryKind::Income)
 			? (1000 + static_cast<int>(items[i].ic))
-			: static_cast<int>(items[i].ec);
+			: (items[i].kind == EntryKind::Transfer ? 2000 : static_cast<int>(items[i].ec));
 		nodes.push_back(Node{ i, std::chrono::sys_days{ items[i].date }, catKey });
 	}
 
