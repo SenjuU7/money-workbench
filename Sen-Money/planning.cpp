@@ -18,15 +18,6 @@ import SenMoney.expense;
 
 namespace {
 
-	std::string norm_key(std::string_view sv) {
-		std::string out;
-		out.reserve(sv.size());
-		for (char c : sv) {
-			if (c != ' ' && c != '\t') out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-		}
-		return out;
-	}
-
 	int days_in_month_gregorian(int year, unsigned month) noexcept {
 		static constexpr int mdays[] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
 		if (month == 2) {
@@ -63,7 +54,7 @@ NetWorthResult compute_net_worth(
 	real.reserve(accounts.size());
 	const Account* pseudoCfg = nullptr;
 	for (const auto& a : accounts) {
-		if (norm_key(a.name).empty()) {
+		if (normalized_key(a.name).empty()) {
 			if (!pseudoCfg) pseudoCfg = &a;
 		}
 		else {
@@ -78,7 +69,7 @@ NetWorthResult compute_net_worth(
 	// index akun berdasarkan nama ternormalisasi; index terakhir = Unassigned
 	std::unordered_map<std::string, std::size_t> accIdx;
 	for (std::size_t i = 0; i < real.size(); ++i) {
-		accIdx[norm_key(real[i].name)] = i;
+		accIdx[normalized_key(real[i].name)] = i;
 	}
 	constexpr std::size_t kUnassigned = static_cast<std::size_t>(-1);
 	const std::size_t nAcc = real.size() + 1; // +1 unassigned
@@ -95,7 +86,7 @@ NetWorthResult compute_net_worth(
 		if (!haveTxn || d < earliest) earliest = d;
 		haveTxn = true;
 		const std::int64_t signedCents = is_income(e) ? e.amountCents : -e.amountCents;
-		const auto it = accIdx.find(norm_key(e.account));
+		const auto it = accIdx.find(normalized_key(e.account));
 		flows.push_back(Flow{ d, signedCents, (it == accIdx.end()) ? kUnassigned : it->second });
 	}
 
@@ -140,7 +131,7 @@ NetWorthResult compute_net_worth(
 	for (std::size_t i = 0; i < real.size(); ++i) {
 		std::size_t cnt = 0;
 		for (const auto& e : items) {
-			if (e.date.ok() && norm_key(e.account) == norm_key(real[i].name)) ++cnt;
+			if (e.date.ok() && normalized_key(e.account) == normalized_key(real[i].name)) ++cnt;
 		}
 		res.accounts.push_back(AccountBalance{
 			.name = real[i].name,
@@ -153,7 +144,7 @@ NetWorthResult compute_net_worth(
 		std::size_t cnt = 0;
 		for (const auto& e : items) {
 			if (!e.date.ok()) continue;
-			if (accIdx.find(norm_key(e.account)) == accIdx.end()) ++cnt;
+			if (accIdx.find(normalized_key(e.account)) == accIdx.end()) ++cnt;
 		}
 		res.accounts.push_back(AccountBalance{
 			.name = "Unassigned",

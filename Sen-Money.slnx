@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="Sen-Money/Sen-Money.vcxproj" />
+  <Project Path="Sen-Money/Sen-Money.vcxproj" Id="55bebdc0-c7d5-4d1f-a36b-879e99447c9b" />
 </Solution>

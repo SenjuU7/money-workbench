@@ -1,5 +1,6 @@
 module;
 
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -71,4 +72,15 @@ export [[nodiscard]] constexpr double cents_to_double(std::int64_t cents) noexce
 export [[nodiscard]] inline std::int64_t double_to_cents(double value) noexcept {
 	const double scaled = value * static_cast<double>(kCentsPerUnit);
 	return static_cast<std::int64_t>(std::llround(scaled));
+}
+
+// Kunci pencocokan nama (akun/kategori): lowercase + buang spasi/tab.
+// Satu-satunya sumber kebenaran — dipakai planning, UI, dan CSV sync.
+export [[nodiscard]] inline std::string normalized_key(std::string_view sv) {
+	std::string out;
+	out.reserve(sv.size());
+	for (char c : sv) {
+		if (c != ' ' && c != '\t') out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+	}
+	return out;
 }

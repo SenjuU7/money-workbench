@@ -261,6 +261,15 @@ namespace {
 
 	constexpr int IDT_SEARCH_DEBOUNCE = 2001;
 
+	constexpr const wchar_t* kCategories[] = {
+		L"Food", L"Transportation", L"Entertainment",
+		L"Utilities", L"Healthcare", L"Education", L"Miscellaneous"
+	};
+
+	constexpr const wchar_t* kIncomeCategories[] = {
+		L"Salary", L"Business", L"Investment", L"Gift", L"Other"
+	};
+
 	struct AppRuntime {
 		std::unique_ptr<AppController> controller;
 		UiHandles ui{};
@@ -273,7 +282,7 @@ namespace {
 		std::vector<OutlierEntry> outliers{};
 		std::vector<DecomposedOutlier> decompOutliers{};
 		WorkbenchSnapshot snapshot{};
-		std::int64_t budgetsCents[7]{
+		std::int64_t budgetsCents[std::size(kCategories)]{
 			15000000, 8000000, 5000000, 10000000, 7500000, 9000000, 5000000
 		};
 		std::int64_t cashBufferCents{ 250000000 };
@@ -313,15 +322,6 @@ namespace {
 	};
 
 	AppRuntime g_app{};
-
-	constexpr const wchar_t* kCategories[] = {
-		L"Food", L"Transportation", L"Entertainment",
-		L"Utilities", L"Healthcare", L"Education", L"Miscellaneous"
-	};
-
-	constexpr const wchar_t* kIncomeCategories[] = {
-		L"Salary", L"Business", L"Investment", L"Gift", L"Other"
-	};
 
 	constexpr COLORREF kPalette[] = {
 		RGB(37, 99, 235),
@@ -654,10 +654,9 @@ namespace {
 		app.accounts.clear();
 		if (!app.controller) return;
 		std::ifstream in(accounts_csv_path(app.controller->csvPath()));
-		if (!in.is_open()) return;
 		std::string line;
 		bool first = true;
-		while (std::getline(in, line)) {
+		while (in.is_open() && std::getline(in, line)) {
 			if (first) { first = false; if (line.starts_with("name,")) continue; }
 			std::vector<std::string> cols;
 			std::string cur; bool q = false;
@@ -678,10 +677,22 @@ namespace {
 			a.openingCents = double_to_cents(std::strtod(cols[2].c_str(), nullptr));
 			app.accounts.push_back(std::move(a));
 		}
-		// Baris nama kosong = konfigurasi bucket "Unassigned" — selalu di akhir
-		// agar index baris listview tetap selaras dengan app.accounts.
+		// Baris nama kosong = konfigurasi bucket "Unassigned" — invariant:
+		// tepat SATU baris pseudo dan selalu di akhir app.accounts, agar index
+		// baris listview (netWorth.accounts = real + pseudo) == index app.accounts.
 		std::stable_partition(app.accounts.begin(), app.accounts.end(),
 			[](const Account& a) { return a.name.find_first_not_of(" \t") != std::string::npos; });
+		auto pseudoIt = std::find_if(app.accounts.begin(), app.accounts.end(),
+			[](const Account& a) { return a.name.find_first_not_of(" \t") == std::string::npos; });
+		if (pseudoIt != app.accounts.end()) {
+			// Buang pseudo ganda — hanya yang pertama yang dipakai compute_net_worth.
+			app.accounts.erase(std::remove_if(std::next(pseudoIt), app.accounts.end(),
+				[](const Account& a) { return a.name.find_first_not_of(" \t") == std::string::npos; }),
+				app.accounts.end());
+		}
+		else {
+			app.accounts.push_back(Account{});
+		}
 	}
 
 	bool save_accounts_csv(const AppRuntime& app) {
@@ -701,32 +712,30 @@ namespace {
 	// "Unassigned". Akun baru disisipkan SEBELUM entri pseudo (nama kosong).
 	void sync_accounts_from_transactions(AppRuntime& app) {
 		if (!app.controller) return;
-		auto norm = [](std::string_view s) {
-			std::string o;
-			o.reserve(s.size());
-			for (char c : s) {
-				if (c != ' ' && c != '\t') o.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-			}
-			return o;
-		};
 		std::unordered_set<std::string> have;
-		for (const auto& a : app.accounts) have.insert(norm(a.name));
+		for (const auto& a : app.accounts) have.insert(normalized_key(a.name));
 
 		auto ins = std::find_if(app.accounts.begin(), app.accounts.end(),
 			[](const Account& a) { return a.name.find_first_not_of(" \t") == std::string::npos; });
+		if (ins == app.accounts.end()) ins = app.accounts.end();
+		const auto insIdx = static_cast<std::size_t>(std::distance(app.accounts.begin(), ins));
+		std::size_t inserted = 0;
 		bool added = false;
 		for (const auto& e : app.controller->items()) {
 			std::string acc = e.account;
 			const auto b = acc.find_first_not_of(" \t");
 			if (b == std::string::npos) continue;
 			acc = acc.substr(b, acc.find_last_not_of(" \t") - b + 1);
-			const std::string key = norm(acc);
+			const std::string key = normalized_key(acc);
 			if (key.empty() || !have.insert(key).second) continue;
 			Account a{};
 			a.name = acc;
 			a.currency = e.currency.empty() ? "IDR" : e.currency;
 			a.openingCents = 0;
 			ins = std::next(app.accounts.insert(ins, std::move(a)));
+			// Geser editingAccount bila insert terjadi sebelum posisinya.
+			if (app.editingAccount && *app.editingAccount >= insIdx + inserted) ++(*app.editingAccount);
+			++inserted;
 			added = true;
 		}
 		if (added) save_accounts_csv(app);
@@ -1133,6 +1142,9 @@ namespace {
 		const std::size_t sig = build_signature(app);
 		if (sig == app.buildSig) return;
 		app.buildSig = sig;
+
+		// Daftarkan akun yang muncul di transaksi ke accounts.csv (idempotent).
+		sync_accounts_from_transactions(app);
 
 		const auto items = app.controller->items();
 
@@ -2713,15 +2725,10 @@ namespace {
 	std::string category_name_utf8(const Expense& e) {
 		if (is_income(e)) {
 			const auto ii = static_cast<std::size_t>(e.ic);
-			const wchar_t* names[] = { L"Salary", L"Business", L"Investment", L"Gift", L"Other" };
-			return wide_to_utf8((ii < 5) ? names[ii] : L"Other");
+			return wide_to_utf8((ii < std::size(kIncomeCategories)) ? kIncomeCategories[ii] : L"Other");
 		}
-		const wchar_t* names[] = {
-			L"Food", L"Transportation", L"Entertainment",
-			L"Utilities", L"Healthcare", L"Education", L"Miscellaneous"
-		};
 		const auto idx = static_cast<std::size_t>(e.ec);
-		return wide_to_utf8((idx < 7) ? names[idx] : L"Miscellaneous");
+		return wide_to_utf8((idx < std::size(kCategories)) ? kCategories[idx] : L"Miscellaneous");
 	}
 
 	std::string format_date_iso_w(std::chrono::year_month_day ymd) {
@@ -3740,7 +3747,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		load_fx_rates(*app);
 		load_accounts_csv(*app);
 		load_goals_csv(*app);
-		sync_accounts_from_transactions(*app);
 		app->lastCsvMtime = read_mtime(app->controller->csvPath());
 		app->lastSavedSnapshot = take_snapshot(*app->controller);
 		app->dirty = false;
@@ -4420,7 +4426,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				}
 				if (changed > 0) {
 					app->dirty = true; app->editingIndex.reset();
-					sync_accounts_from_transactions(*app);
 					append_audit_log(app->controller->csvPath(), "SETACC",
 						accU8 + " rows=" + std::to_string(changed));
 					sync_month_combo(*app); rebuild_workbench(*app);
@@ -4547,11 +4552,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				load_fx_rates(*app);
 				load_accounts_csv(*app);
 				load_goals_csv(*app);
-				sync_accounts_from_transactions(*app);
 				++app->auxRevision;
 				app->lastCsvMtime = read_mtime(app->controller->csvPath());
 				app->lastSavedSnapshot = take_snapshot(*app->controller);
-				app->dirty = false; app->editingIndex.reset(); app->undoStack.clear(); app->redoStack.clear();
+				app->dirty = false; app->editingIndex.reset(); app->editingGoal.reset(); app->editingAccount.reset();
+				app->undoStack.clear(); app->redoStack.clear();
 				append_audit_log(app->controller->csvPath(), "RELOAD", "rows=" + std::to_string(app->lastSavedSnapshot.size()));
 				sync_month_combo(*app); rebuild_workbench(*app);
 				return 0;
@@ -4579,7 +4584,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				}
 				else {
 					app->dirty = true;
-					sync_accounts_from_transactions(*app);
 					append_audit_log(app->controller->csvPath(), "IMPORT", "rows=" + std::to_string(n));
 					sync_month_combo(*app); rebuild_workbench(*app);
 					wchar_t msg[96]{};
@@ -4682,7 +4686,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					}
 				}
 				if (!found) {
-					app->accounts.push_back(Account{ nameU, ccyU, double_to_cents(ov) });
+					// Sisipkan SEBELUM baris pseudo (nama kosong) agar invariant
+					// "pseudo selalu terakhir" terjaga — index listview == app.accounts.
+					const auto pseudoIt = std::find_if(app->accounts.begin(), app->accounts.end(),
+						[](const Account& a) { return a.name.find_first_not_of(" \t") == std::string::npos; });
+					const auto ins = pseudoIt == app->accounts.end() ? app->accounts.end() : pseudoIt;
+					const auto insIdx = static_cast<std::size_t>(std::distance(app->accounts.begin(), ins));
+					if (app->editingAccount && *app->editingAccount >= insIdx) ++(*app->editingAccount);
+					app->accounts.insert(ins, Account{ nameU, ccyU, double_to_cents(ov) });
 				}
 				save_accounts_csv(*app);
 				++app->auxRevision;
@@ -4702,6 +4713,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				if (idx >= app->accounts.size()) {
 					app->accounts.push_back(Account{});
 					save_accounts_csv(*app);
+					++app->auxRevision;
 				}
 				load_account_into_form(*app, idx);
 				return 0;
