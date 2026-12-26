@@ -11,6 +11,7 @@
 #include <commdlg.h>
 #include <uxtheme.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdarg>
 #include <map>
@@ -1146,6 +1147,29 @@ namespace {
 		return due;
 	}
 
+	// Rasio hari yang sudah berlalu dalam bulan (year, month) relatif thd today.
+	// 1.0 untuk bulan lampau, day/daysInMonth untuk bulan berjalan, 0.0 bulan depan.
+	double month_elapsed_ratio(int year, unsigned month, std::chrono::sys_days today) {
+		const auto t = std::chrono::year_month_day{ today };
+		const int ty = static_cast<int>(t.year());
+		const unsigned tm = static_cast<unsigned>(t.month());
+		if (year < ty || (year == ty && month < tm)) return 1.0;
+		if (year == ty && month == tm) {
+			static constexpr int kDim[] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+			int dim = kDim[month - 1];
+			if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) dim = 29;
+			return static_cast<double>(static_cast<unsigned>(t.day())) / static_cast<double>(dim);
+		}
+		return 0.0;
+	}
+
+	// Proyeksi rasio budget akhir bulan: actualRatio / elapsedRatio.
+	// elapsed<=0 (bulan depan / data belum jalan) -> pakai actualRatio apa adanya.
+	double projected_budget_ratio(double actualRatio, double elapsedRatio) {
+		if (elapsedRatio <= 0.001) return actualRatio;
+		return actualRatio / elapsedRatio;
+	}
+
 	std::vector<Expense> active_scope_items(const AppRuntime& app) {
 		if (!app.controller) return {};
 		const auto all = app.controller->items();
@@ -1545,6 +1569,38 @@ namespace {
 
 		// Metrics
 		const auto& metrics = app.snapshot.metrics;
+
+		// MoM delta per kategori expense: bulan terpilih vs bulan sebelumnya
+		// (semua item, IDR). Bulan acuan = monthSel jika difilter, else bulan ini.
+		std::array<std::int64_t, std::size(kCategories)> momCur{}, momPrev{};
+		{
+			int refY = 0;
+			unsigned refM = 0;
+			if (app.monthSel > 0 && app.monthSel <= static_cast<int>(app.monthBuckets.size())) {
+				refY = app.monthBuckets[static_cast<std::size_t>(app.monthSel - 1)].year;
+				refM = app.monthBuckets[static_cast<std::size_t>(app.monthSel - 1)].month;
+			}
+			else {
+				const auto tdy = std::chrono::year_month_day{ std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()) };
+				refY = static_cast<int>(tdy.year());
+				refM = static_cast<unsigned>(tdy.month());
+			}
+			int py = refY;
+			unsigned pm = refM;
+			if (pm == 1) { pm = 12; --py; } else { --pm; }
+			if (app.controller) {
+				for (const auto& e : app.controller->items()) {
+					if (!e.date.ok() || !is_expense(e)) continue;
+					const auto ymd = std::chrono::year_month_day{ e.date };
+					const auto idx = static_cast<std::size_t>(e.ec);
+					if (idx >= momCur.size()) continue;
+					const std::int64_t c = fx_base_cents(app, e);
+					if (static_cast<int>(ymd.year()) == refY && static_cast<unsigned>(ymd.month()) == refM) momCur[idx] += c;
+					else if (static_cast<int>(ymd.year()) == py && static_cast<unsigned>(ymd.month()) == pm) momPrev[idx] += c;
+				}
+			}
+		}
+
 		SendMessageW(app.ui.listMetrics, WM_SETREDRAW, FALSE, 0);
 		ListView_DeleteAllItems(app.ui.listMetrics);
 		for (int row = 0; row < static_cast<int>(metrics.size()); ++row) {
@@ -1567,6 +1623,23 @@ namespace {
 			ListView_SetItemText(app.ui.listMetrics, row, 4, cumBuf);
 			std::wstring maxW = format_cents_w(m.maxCents);
 			ListView_SetItemText(app.ui.listMetrics, row, 5, maxW.data());
+			const auto midx = static_cast<std::size_t>(m.ec);
+			wchar_t momBuf[32]{};
+			if (midx < momCur.size()) {
+				const std::int64_t cur = momCur[midx];
+				const std::int64_t prev = momPrev[midx];
+				if (prev > 0) {
+					swprintf_s(momBuf, L"%+.0f%%",
+						100.0 * static_cast<double>(cur - prev) / static_cast<double>(prev));
+				}
+				else if (cur > 0) {
+					wcscpy_s(momBuf, L"new");
+				}
+				else {
+					wcscpy_s(momBuf, L"-");
+				}
+			}
+			ListView_SetItemText(app.ui.listMetrics, row, 6, momBuf);
 		}
 		SendMessageW(app.ui.listMetrics, WM_SETREDRAW, TRUE, 0);
 		InvalidateRect(app.ui.listMetrics, nullptr, TRUE);
@@ -1710,10 +1783,35 @@ namespace {
 				ListView_SetItemText(app.ui.listGoals, row, 4, dlW.data());
 				std::wstring pjW = (ev.projectedDate && ev.projectedDate->ok()) ? format_date_w(*ev.projectedDate) : L"-";
 				ListView_SetItemText(app.ui.listGoals, row, 5, pjW.data());
-				const wchar_t* status = !ev.valid ? L"N/A"
-					: (ev.monthsNeeded < 0 ? L"No savings"
-						: (ev.onTrack ? L"On track" : L"Behind"));
-				ListView_SetItemText(app.ui.listGoals, row, 6, const_cast<LPWSTR>(status));
+				std::wstring status;
+				if (!ev.valid) {
+					status = L"N/A";
+				}
+				else if (ev.monthsNeeded < 0) {
+					status = L"No savings";
+				}
+				else if (ev.monthsNeeded == 0) {
+					status = L"Reached";
+				}
+				else {
+					wchar_t sb[80]{};
+					if (ev.onTrack) {
+						swprintf_s(sb, L"On track ~%dmo", ev.monthsNeeded);
+					}
+					else {
+						int lateMo = 0;
+						if (g.deadline.ok() && ev.projectedDate && ev.projectedDate->ok()) {
+							const auto& p = *ev.projectedDate;
+							lateMo = (static_cast<int>(p.year()) * 12 + static_cast<unsigned>(p.month()))
+								- (static_cast<int>(g.deadline.year()) * 12 + static_cast<unsigned>(g.deadline.month()));
+							if (lateMo < 0) lateMo = 0;
+						}
+						if (lateMo > 0) swprintf_s(sb, L"Behind ~%dmo", lateMo);
+						else swprintf_s(sb, L"Behind");
+					}
+					status = sb;
+				}
+				ListView_SetItemText(app.ui.listGoals, row, 6, const_cast<LPWSTR>(status.c_str()));
 			}
 			SendMessageW(app.ui.listGoals, WM_SETREDRAW, TRUE, 0);
 			InvalidateRect(app.ui.listGoals, nullptr, TRUE);
@@ -2164,6 +2262,8 @@ namespace {
 		DeleteDC(mem);
 	}
 
+	std::wstring fit_text_w(HDC hdc, HFONT font, const std::wstring& s, int maxW);
+
 	void draw_networth_chart(HWND hChart, HDC hdc, const AppRuntime& app) {
 		RECT rc{};
 		GetClientRect(hChart, &rc);
@@ -2209,7 +2309,9 @@ namespace {
 		minV -= pad; maxV += pad;
 
 		const int left = 90;
-		const int right = std::max(left + 20, w - 20);
+		// Sisakan panel kanan untuk komposisi akun jika lebar cukup.
+		const int compW = (w >= 780) ? 260 : 0;
+		const int right = std::max(left + 20, w - 20 - compW);
 		const int top = 16;
 		const int bottom = std::max(top + 20, h - 30);
 
@@ -2257,6 +2359,64 @@ namespace {
 			static_cast<unsigned>(std::chrono::year_month_day{ series.back().day }.day()));
 		TextOutW(mem, left, bottom + 10, d0, static_cast<int>(wcslen(d0)));
 		TextOutW(mem, right - 80, bottom + 10, d1, static_cast<int>(wcslen(d1)));
+
+		// ---- Komposisi per akun (panel kanan) ----
+		if (compW > 0 && !app.netWorth.accounts.empty()) {
+			const int cx = right + 28;
+			const int cw = compW - 32;
+			SelectObject(mem, app.ui.fontBold);
+			SetTextColor(mem, app.ui.theme.textMain);
+			TextOutW(mem, cx, 10, L"Composition", 11);
+
+			std::vector<std::size_t> ord(app.netWorth.accounts.size());
+			for (std::size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+			std::sort(ord.begin(), ord.end(), [&](std::size_t a, std::size_t b) {
+				return std::llabs(app.netWorth.accounts[a].balanceCents)
+					> std::llabs(app.netWorth.accounts[b].balanceCents);
+			});
+			std::int64_t maxAbs = 1;
+			for (const auto& a : app.netWorth.accounts)
+				maxAbs = std::max(maxAbs, std::llabs(a.balanceCents));
+
+			HPEN divPen = CreatePen(PS_SOLID, 1, app.ui.theme.border);
+			HGDIOBJ odv = SelectObject(mem, divPen);
+			MoveToEx(mem, right + 14, 6, nullptr);
+			LineTo(mem, right + 14, bottom + 10);
+			SelectObject(mem, odv);
+			DeleteObject(divPen);
+
+			const int rowH2 = 22;
+			const int maxRows = std::max(0, (bottom + 8 - 36) / rowH2);
+			const std::size_t shown = std::min<std::size_t>(ord.size(), static_cast<std::size_t>(maxRows));
+			for (std::size_t r = 0; r < shown; ++r) {
+				const auto& b = app.netWorth.accounts[ord[r]];
+				const int ry = 36 + static_cast<int>(r) * rowH2;
+				// bar proporsional thd saldo absolut terbesar
+				const int bw = static_cast<int>(std::clamp<double>(
+					static_cast<double>(std::llabs(b.balanceCents)) / static_cast<double>(maxAbs), 0.02, 1.0)
+					* static_cast<double>(cw - 150));
+				HBRUSH brC = CreateSolidBrush(kPalette[r % (sizeof(kPalette) / sizeof(kPalette[0]))]);
+				RECT bar{ cx, ry + 3, cx + bw, ry + 11 };
+				FillRect(mem, &bar, brC);
+				DeleteObject(brC);
+				// nama + saldo
+				SelectObject(mem, app.ui.fontBody);
+				SetTextColor(mem, app.ui.theme.textMain);
+				const std::wstring nm = fit_text_w(mem, app.ui.fontBody, utf8_to_wide(b.name), cw - 160);
+				TextOutW(mem, cx, ry + 13, nm.c_str(), static_cast<int>(nm.size()));
+				std::wstring balW = format_cents_w(b.balanceCents);
+				SIZE bsz{};
+				GetTextExtentPoint32W(mem, balW.c_str(), static_cast<int>(balW.size()), &bsz);
+				TextOutW(mem, cx + cw - bsz.cx, ry + 13, balW.c_str(), static_cast<int>(balW.size()));
+			}
+			if (ord.size() > shown) {
+				SelectObject(mem, app.ui.fontBody);
+				SetTextColor(mem, app.ui.theme.textMuted);
+				wchar_t more[48]{};
+				swprintf_s(more, L"+%zu more", ord.size() - shown);
+				TextOutW(mem, cx, 36 + static_cast<int>(shown) * rowH2, more, static_cast<int>(wcslen(more)));
+			}
+		}
 
 		SelectObject(mem, oldBrush);
 		SelectObject(mem, oldPen);
@@ -2386,6 +2546,23 @@ namespace {
 
 		// Tinggi baris dinamis: 7 kategori harus selalu muat di atas footer burn-rate,
 		// berapapun tinggi panel (window bisa di-resize kecil).
+		// Scope month untuk pace projection (sama dengan burn-rate di footer).
+		int scopeYear = 0;
+		unsigned scopeMonth = 0;
+		if (!scope.empty()) {
+			if (app.monthSel > 0 && app.monthSel <= static_cast<int>(app.monthBuckets.size())) {
+				scopeYear = app.monthBuckets[static_cast<std::size_t>(app.monthSel - 1)].year;
+				scopeMonth = app.monthBuckets[static_cast<std::size_t>(app.monthSel - 1)].month;
+			}
+			else {
+				scopeYear = static_cast<int>(scope.back().date.year());
+				scopeMonth = static_cast<unsigned>(scope.back().date.month());
+			}
+		}
+		const auto todayDays = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
+		const double elapsedRatio = (scopeYear > 0)
+			? month_elapsed_ratio(scopeYear, scopeMonth, todayDays) : 1.0;
+
 		const int nCat = static_cast<int>(std::size(kCategories));
 		const int rowH = std::clamp((h - 58 - 64) / nCat, 26, 46);
 		const int barH = std::min(12, rowH - 18);
@@ -2397,10 +2574,15 @@ namespace {
 			const std::int64_t bgt = app.budgetsCents[i];
 			totalBudget += bgt;
 
+			const double ratio = (bgt > 0) ? (static_cast<double>(actual) / static_cast<double>(bgt)) : 0.0;
+			const double projRatio = projected_budget_ratio(ratio, elapsedRatio);
+
 			SelectObject(mem, app.ui.fontBody);
 			SetTextColor(mem, app.ui.theme.textMain);
-			wchar_t line[160]{};
-			swprintf_s(line, L"%s: %s / %s", kCategories[i], format_cents_w(actual).c_str(), format_cents_w(bgt).c_str());
+			wchar_t line[192]{};
+			swprintf_s(line, L"%s: %s / %s (%.0f%%>%.0f%%)", kCategories[i],
+				format_cents_w(actual).c_str(), format_cents_w(bgt).c_str(),
+				ratio * 100.0, projRatio * 100.0);
 			TextOutW(mem, 14, y, line, static_cast<int>(wcslen(line)));
 
 			const int barTop = y + rowH - barH - 6;
@@ -2409,28 +2591,31 @@ namespace {
 			FillRect(mem, &barBg, brTrack);
 			DeleteObject(brTrack);
 
-			const double ratio = (bgt > 0) ? (static_cast<double>(actual) / static_cast<double>(bgt)) : 0.0;
 			const int fillW = static_cast<int>(std::clamp(ratio, 0.0, 1.0) * static_cast<double>(barBg.right - barBg.left));
-			COLORREF fillCol = (ratio > 1.0) ? RGB(220, 38, 38) : ((ratio > 0.8) ? RGB(217, 119, 6) : RGB(13, 148, 136));
+			COLORREF fillCol = (projRatio > 1.0) ? RGB(220, 38, 38)
+				: ((projRatio > 0.8 || ratio > 0.8) ? RGB(217, 119, 6) : RGB(13, 148, 136));
 			RECT fill{ barBg.left, barBg.top, barBg.left + fillW, barBg.bottom };
 			HBRUSH brFill = CreateSolidBrush(fillCol);
 			FillRect(mem, &fill, brFill);
 			DeleteObject(brFill);
 
+			// Tick pace: posisi seharusnya spend sekarang (elapsed ratio bulan).
+			if (elapsedRatio > 0.0 && elapsedRatio < 1.0 && bgt > 0) {
+				const int tickX = barBg.left + static_cast<int>(elapsedRatio * static_cast<double>(barBg.right - barBg.left));
+				HPEN tickPen = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+				HGDIOBJ ot = SelectObject(mem, tickPen);
+				MoveToEx(mem, tickX, barBg.top - 1, nullptr);
+				LineTo(mem, tickX, barBg.bottom + 1);
+				SelectObject(mem, ot);
+				DeleteObject(tickPen);
+			}
+
 			y += rowH;
 		}
 
 		if (!scope.empty()) {
-			int yy = 2026;
-			unsigned mm = 12;
-			if (app.monthSel > 0 && app.monthSel <= static_cast<int>(app.monthBuckets.size())) {
-				yy = app.monthBuckets[static_cast<std::size_t>(app.monthSel - 1)].year;
-				mm = app.monthBuckets[static_cast<std::size_t>(app.monthSel - 1)].month;
-			}
-			else {
-				yy = static_cast<int>(scope.back().date.year());
-				mm = static_cast<unsigned>(scope.back().date.month());
-			}
+			const int yy = scopeYear;
+			const unsigned mm = scopeMonth;
 
 			// Budget scope: if a single expense category is filtered, compare
 			// against that category's budget only; otherwise use the total.
@@ -2528,6 +2713,31 @@ namespace {
 		const double savRate = (mtdInc > 0)
 			? (100.0 * static_cast<double>(mtdInc - mtdExp) / static_cast<double>(mtdInc)) : 0.0;
 
+		// Perbandingan apples-to-apples: spend MTD vs spend bulan lalu pada
+		// hari yang sama dalam bulan (prev day <= today.day).
+		std::int64_t prevMtdExp = 0;
+		{
+			int py = static_cast<int>(todayYmd.year());
+			unsigned pm = static_cast<unsigned>(todayYmd.month());
+			if (pm == 1) { pm = 12; --py; } else { --pm; }
+			const unsigned tday = static_cast<unsigned>(todayYmd.day());
+			if (app.controller) {
+				for (const auto& e : app.controller->items()) {
+				if (!e.date.ok() || is_income(e)) continue;
+				const auto ymd = std::chrono::year_month_day{ e.date };
+				if (static_cast<int>(ymd.year()) != py || static_cast<unsigned>(ymd.month()) != pm) continue;
+					if (static_cast<unsigned>(ymd.day()) > tday) continue;
+					prevMtdExp += fx_base_cents(app, e);
+				}
+			}
+		}
+		std::wstring vsLastVal = L"-";
+		if (prevMtdExp > 0) {
+			const double dPct = 100.0 * static_cast<double>(mtdExp - prevMtdExp) / static_cast<double>(prevMtdExp);
+			vsLastVal = (dPct > 0 ? L"+" : L"") + format_cents_w(mtdExp - prevMtdExp) + L" (" +
+				[&] { wchar_t b[24]{}; swprintf_s(b, L"%+.1f%%", dPct); return std::wstring(b); }() + L")";
+		}
+
 		wchar_t savBuf[32]{};
 		swprintf_s(savBuf, L"%.1f%%", savRate);
 		const std::int64_t nwDeltaC = nwNow - nwPrev;
@@ -2535,18 +2745,19 @@ namespace {
 			: (nwDeltaC > 0 ? L"+" : L"") + format_cents_w(nwDeltaC) + L" / 7d";
 
 		struct Card { const wchar_t* title; std::wstring value; std::wstring sub; COLORREF col; };
-		Card cards[3] = {
+		Card cards[4] = {
 			{ L"NET WORTH", format_cents_w(nwNow), nwDelta, RGB(37, 99, 235) },
 			{ L"SPEND THIS MONTH", format_cents_w(mtdExp), L"MTD, all accounts", RGB(220, 38, 38) },
 			{ L"SAVINGS RATE", savBuf, L"income - expense", RGB(13, 148, 136) },
+			{ L"VS LAST MO", vsLastVal, L"spend delta vs prev MTD", RGB(79, 70, 229) },
 		};
 
 		// ---- Kartu: layout tetap, teks di-clip ----
 		const int cardY = 30;
 		const int cardH = std::clamp(h / 4, 64, 92);
 		const int cardGap = 10;
-		const int cardW = std::max(90, (w - 28 - cardGap * 2) / 3);
-		for (int i = 0; i < 3; ++i) {
+		const int cardW = std::max(80, (w - 28 - cardGap * 3) / 4);
+		for (int i = 0; i < 4; ++i) {
 			const int cx = 14 + i * (cardW + cardGap);
 			RECT cardRc{ cx, cardY, cx + cardW, cardY + cardH };
 			HBRUSH brCard = CreateSolidBrush(app.ui.theme.bgApp);
@@ -2647,6 +2858,8 @@ namespace {
 					? static_cast<double>(actualByCat[i]) / static_cast<double>(app.budgetsCents[i]) : 0.0;
 				if (r >= 1.0) ++overCount; else if (r >= 0.8) ++warnCount;
 			}
+			const double dashElapsed = month_elapsed_ratio(
+				static_cast<int>(todayYmd.year()), static_cast<unsigned>(todayYmd.month()), today);
 
 			const int budHeaderH = 20;
 			const int warnH = (warnCount + overCount > 0) ? 20 : 0;
@@ -2660,13 +2873,14 @@ namespace {
 				if (ry + rowH > secY + secH - warnH - sparkH) break;
 				const std::int64_t bgt = app.budgetsCents[i];
 				const double ratio = (bgt > 0) ? static_cast<double>(actualByCat[i]) / static_cast<double>(bgt) : 0.0;
-				wchar_t pct[16]{};
-				swprintf_s(pct, L"%.0f%%", ratio * 100.0);
+				const double proj = projected_budget_ratio(ratio, dashElapsed);
+				wchar_t pct[24]{};
+				swprintf_s(pct, L"%.0f%%>%.0f%%", ratio * 100.0, proj * 100.0);
 				wchar_t line[256]{};
 				swprintf_s(line, L"%s  %s/%s (%s)", kCategories[i],
 					format_cents_w(actualByCat[i]).c_str(), format_cents_w(bgt).c_str(), pct);
 				SelectObject(mem, app.ui.fontBody);
-				SetTextColor(mem, ratio >= 1.0 ? RGB(220, 38, 38) : (ratio >= 0.8 ? RGB(217, 119, 6) : app.ui.theme.textMain));
+				SetTextColor(mem, proj >= 1.0 ? RGB(220, 38, 38) : (ratio >= 0.8 ? RGB(217, 119, 6) : app.ui.theme.textMain));
 				const std::wstring fit = fit_text_w(mem, app.ui.fontBody, line, labelMaxW);
 				TextOutW(mem, budX, ry + 3, fit.c_str(), static_cast<int>(fit.size()));
 				// mini bar di kanan kolom
@@ -2677,7 +2891,7 @@ namespace {
 				DeleteObject(brT);
 				const int fillW = static_cast<int>(std::clamp(ratio, 0.0, 1.0) * barW);
 				RECT fill{ track.left, track.top, track.left + fillW, track.bottom };
-				HBRUSH brF = CreateSolidBrush(ratio >= 1.0 ? RGB(220, 38, 38) : (ratio >= 0.8 ? RGB(217, 119, 6) : RGB(13, 148, 136)));
+				HBRUSH brF = CreateSolidBrush(proj >= 1.0 ? RGB(220, 38, 38) : (ratio >= 0.8 ? RGB(217, 119, 6) : RGB(13, 148, 136)));
 				FillRect(mem, &fill, brF);
 				DeleteObject(brF);
 				ry += rowH;
@@ -4500,9 +4714,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
 		ui.listMetrics = make_ctl(hWnd, WC_LISTVIEWW, L"", lvStyle, ID_LV_METRICS, hInst);
 		ListView_SetExtendedListViewStyle(ui.listMetrics, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-		const wchar_t* metHdr[] = { L"Category", L"Cnt", L"Total", L"Share %", L"Cum. %", L"Max" };
-		const int metW[] = { 160, 80, 140, 90, 90, 130 };
-		for (int i = 0; i < 6; ++i) {
+		const wchar_t* metHdr[] = { L"Category", L"Cnt", L"Total", L"Share %", L"Cum. %", L"Max", L"MoM Δ" };
+		const int metW[] = { 140, 70, 130, 80, 80, 120, 90 };
+		for (int i = 0; i < 7; ++i) {
 			LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
 			col.pszText = const_cast<wchar_t*>(metHdr[i]); col.cx = metW[i];
 			col.fmt = (i >= 1) ? LVCFMT_RIGHT : LVCFMT_LEFT;
@@ -4801,6 +5015,25 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			const int selRow = ListView_GetNextItem(app->ui.listAccounts, -1, LVNI_SELECTED);
 			if (selRow >= 0 && static_cast<std::size_t>(selRow) < app->accounts.size()) {
 				load_account_into_form(*app, static_cast<std::size_t>(selRow));
+			}
+		}
+		// Drill-down: klik outlier -> filter ledger ke tanggal transaksi tsb.
+		if (hdr->idFrom == ID_LV_OUTLIERS && hdr->code == NM_CLICK) {
+			const int row = ListView_GetNextItem(app->ui.listOutliers, -1, LVNI_SELECTED);
+			if (row >= 0 && static_cast<std::size_t>(row) < app->outliers.size()) {
+				const auto& o = app->outliers[static_cast<std::size_t>(row)];
+				if (o.expense.date.ok()) {
+					const auto ymd = std::chrono::year_month_day{ o.expense.date };
+					app->dateFrom = ymd;
+					app->dateTo = ymd;
+					SetWindowTextW(app->ui.edtFrom, format_date_w(ymd).c_str());
+					SetWindowTextW(app->ui.edtTo, format_date_w(ymd).c_str());
+					app->activeTab = 1; // Ledger
+					TabCtrl_SetCurSel(app->ui.tab, 1);
+					apply_tab_visibility(*app);
+					rebuild_workbench(*app);
+					set_status(*app, L"Ledger filtered to outlier date - clear date fields to reset.");
+				}
 			}
 		}
 		return 0;
