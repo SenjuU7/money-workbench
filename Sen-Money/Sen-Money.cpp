@@ -451,6 +451,27 @@ namespace {
 		return group(digits);
 	}
 
+	// Live-regroup ribuan pada EDIT control dengan caret preservation.
+	// Dipakai form utama maupun dialog aux (Split).
+	void regroup_edit_live(HWND editCtl) {
+		const std::wstring cur = get_window_text_w(editCtl);
+		if (auto rg = regroup_digits_w(cur); rg && *rg != cur) {
+			const DWORD sel = static_cast<DWORD>(SendMessageW(editCtl, EM_GETSEL, 0, 0));
+			const int caret = static_cast<int>(LOWORD(sel));
+			int digitsBefore = 0;
+			for (int i = 0; i < caret && i < static_cast<int>(cur.size()); ++i) {
+				if (cur[static_cast<std::size_t>(i)] >= L'0' && cur[static_cast<std::size_t>(i)] <= L'9') ++digitsBefore;
+			}
+			SetWindowTextW(editCtl, rg->c_str());
+			int pos = 0, seen = 0;
+			while (pos < static_cast<int>(rg->size()) && seen < digitsBefore) {
+				if ((*rg)[static_cast<std::size_t>(pos)] >= L'0' && (*rg)[static_cast<std::size_t>(pos)] <= L'9') ++seen;
+				++pos;
+			}
+			SendMessageW(editCtl, EM_SETSEL, pos, pos);
+		}
+	}
+
 	// Normalisasi input nominal user ke bentuk kanonik "digits[.decimals]".
 	// Menerima: 25000 | 25000.50 | 25.000,50 | 25,000.50 | 25000,50 | 25 000
 	std::optional<std::wstring> normalize_amount_user(std::wstring_view ws) {
@@ -3071,7 +3092,11 @@ namespace {
 		HWND combos[4]{};
 		HWND edits[4]{};
 		HWND statusLbl{};
+		HWND sumLbl{};
+		const wchar_t* const* catNames{};
+		int catCount{};
 		HFONT font{};
+		HFONT fontBold{};
 		HINSTANCE hInst{};
 	};
 
@@ -3082,6 +3107,32 @@ namespace {
 
 	void aux_dlg_set_status(AuxDlgState& st, const wchar_t* msg) {
 		if (st.statusLbl) SetWindowTextW(st.statusLbl, msg);
+	}
+
+	// Footer split: total teralokasi vs sisa yang harus pas dengan nominal asli.
+	void aux_dlg_update_sum(AuxDlgState& st) {
+		if (!st.sumLbl) return;
+		if (st.mode == AuxDlgMode::SetCategory) {
+			const int sel = static_cast<int>(SendMessageW(st.combos[0], CB_GETCURSEL, 0, 0));
+			std::wstring t = L"New category: ";
+			t += (sel >= 0 && st.catNames && sel < st.catCount)
+				? std::wstring(st.catNames[sel]) : L"-";
+			SetWindowTextW(st.sumLbl, t.c_str());
+			return;
+		}
+		std::int64_t sum = 0;
+		for (int i = 0; i < 4; ++i) {
+			const std::wstring amtW = get_window_text_w(st.edits[i]);
+			if (amtW.empty()) continue;
+			const auto v = parse_amount_user(amtW);
+			if (v && *v > 0.0) sum += double_to_cents(*v);
+		}
+		const std::int64_t remain = st.orig.amountCents - sum;
+		wchar_t buf[256]{};
+		swprintf_s(buf, L"Allocated: %s    Remaining: %s%s",
+			format_cents_w(sum).c_str(), format_cents_w(remain).c_str(),
+			(remain == 0 && sum > 0) ? L"  (balanced)" : L"");
+		SetWindowTextW(st.sumLbl, buf);
 	}
 
 	void aux_dlg_ok(AuxDlgState& st, HWND dlg) {
@@ -3148,40 +3199,66 @@ namespace {
 		case WM_CREATE: {
 			st = static_cast<AuxDlgState*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
 			SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
-			st->font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+			st->font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+				DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+				CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+			st->fontBold = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
 				DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
 				CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 			const bool split = (st->mode == AuxDlgMode::Split);
 			const int rows = split ? 4 : 1;
-			int y = 14;
 
-			wchar_t title[256]{};
+			auto mk_static = [&](const wchar_t* text, int x, int y, int w, int h,
+					DWORD style = SS_LEFT, HFONT f = nullptr) {
+				HWND s = CreateWindowExW(0, L"STATIC", text,
+					WS_CHILD | WS_VISIBLE | style, x, y, w, h, dlg, nullptr, st->hInst, nullptr);
+				SendMessageW(s, WM_SETFONT, reinterpret_cast<WPARAM>(f ? f : st->font), TRUE);
+				return s;
+			};
+
+			// Header: judul bold + deskripsi + baris info transaksi.
+			mk_static(split ? L"Split transaction" : L"Set category",
+				14, 12, 540, 22, SS_LEFT, st->fontBold);
+			int y = 38;
 			if (split) {
-				swprintf_s(title, L"Split: %s — total %s",
-					utf8_to_wide(st->orig.description).c_str(),
-					format_cents_w(st->orig.amountCents).c_str());
+				mk_static(utf8_to_wide(st->orig.description).c_str(),
+					14, y, 540, 20, SS_ENDELLIPSIS);
+				y += 22;
+				std::wstring info = L"Total: " + format_cents_w(st->orig.amountCents)
+					+ L" " + utf8_to_wide(st->orig.currency)
+					+ L"   |   " + format_date_w(st->orig.date)
+					+ L"   |   " + (st->orig.account.empty() ? std::wstring(L"-")
+						: utf8_to_wide(st->orig.account));
+				mk_static(info.c_str(), 14, y, 540, 18, SS_ENDELLIPSIS);
+				y += 24;
+				// Header kolom
+				mk_static(L"Category", 40, y, 260, 16);
+				mk_static(L"Amount", 330, y, 200, 16);
+				y += 22;
 			}
 			else {
-				swprintf_s(title, L"Set category (%zu rows)", st->selCount);
+				wchar_t sub[96]{};
+				swprintf_s(sub, L"Apply to %zu selected row(s)", st->selCount);
+				mk_static(sub, 14, y, 440, 20, SS_ENDELLIPSIS);
+				y += 30;
 			}
-			HWND lblTitle = CreateWindowExW(0, L"STATIC", title, WS_CHILD | WS_VISIBLE,
-				10, y, 500, 20, dlg, nullptr, st->hInst, nullptr);
-			y += 26;
 
 			const wchar_t* const* cats = st->isIncome ? kIncomeCategories : kCategories;
 			const int catCount = st->isIncome ? static_cast<int>(std::size(kIncomeCategories))
 				: static_cast<int>(std::size(kCategories));
+			st->catNames = cats;
+			st->catCount = catCount;
 			for (int i = 0; i < rows; ++i) {
 				if (split) {
 					wchar_t partLbl[32]{};
-					swprintf_s(partLbl, L"Part %d", i + 1);
-					HWND pl = CreateWindowExW(0, L"STATIC", partLbl, WS_CHILD | WS_VISIBLE,
-						10, y + 4, 44, 16, dlg, nullptr, st->hInst, nullptr);
-					SendMessageW(pl, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+					swprintf_s(partLbl, L"%d.", i + 1);
+					mk_static(partLbl, 14, y + 3, 22, 18);
 				}
+				const int cbX = split ? 40 : 16;
+				const int cbW = split ? 270 : 430;
 				HWND cb = CreateWindowExW(0, L"COMBOBOX", nullptr,
 					WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-					split ? 60 : 10, y, split ? 190 : 300, 200, dlg,
+					cbX, y, cbW, 200, dlg,
 					reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_COMBO_BASE + i)), st->hInst, nullptr);
 				for (int c = 0; c < catCount; ++c) {
 					SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(cats[c]));
@@ -3192,31 +3269,46 @@ namespace {
 
 				if (split) {
 					HWND ed = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-						WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-						260, y, 130, 22, dlg,
+						WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_RIGHT,
+						330, y, 200, 23, dlg,
 						reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_EDIT_BASE + i)), st->hInst, nullptr);
 					SendMessageW(ed, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+					SendMessageW(ed, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"0.00"));
 					st->edits[i] = ed;
 				}
 				y += 30;
 			}
 
-			st->statusLbl = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-				10, y + 2, 480, 18, dlg, nullptr, st->hInst, nullptr);
-			SendMessageW(st->statusLbl, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
-			y += 26;
+			st->sumLbl = mk_static(L"", 16, y + 2, 330, 20);
+			st->statusLbl = mk_static(L"", 350, y + 2, 200, 20);
+			y += 32;
 
-			HWND btnOk = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-				340, y, 80, 26, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_OK)), st->hInst, nullptr);
+			const int btnY = y + 6;
 			HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-				430, y, 80, 26, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_CANCEL)), st->hInst, nullptr);
-			SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+				split ? 366 : 266, btnY, 92, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_CANCEL)), st->hInst, nullptr);
+			HWND btnOk = CreateWindowExW(0, L"BUTTON", split ? L"Split" : L"Apply",
+				WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+				split ? 466 : 366, btnY, 92, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(AUX_ID_OK)), st->hInst, nullptr);
+			SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(st->fontBold), TRUE);
 			SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
-			SendMessageW(lblTitle, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+			aux_dlg_update_sum(*st);
 			return 0;
 		}
 		case WM_COMMAND: {
 			const int id = LOWORD(wParam);
+			const int code = HIWORD(wParam);
+			if (st && code == EN_CHANGE && id >= AUX_ID_EDIT_BASE && id < AUX_ID_EDIT_BASE + 4) {
+				const int i = id - AUX_ID_EDIT_BASE;
+				if (st->mode == AuxDlgMode::Split && st->edits[i]) {
+					regroup_edit_live(st->edits[i]);
+					aux_dlg_update_sum(*st);
+				}
+				return 0;
+			}
+			if (st && code == CBN_SELCHANGE && st->mode == AuxDlgMode::SetCategory) {
+				aux_dlg_update_sum(*st);
+				return 0;
+			}
 			if (id == AUX_ID_OK) { aux_dlg_ok(*st, dlg); return 0; }
 			if (id == AUX_ID_CANCEL) { DestroyWindow(dlg); return 0; }
 			return 0;
@@ -3226,6 +3318,7 @@ namespace {
 			return 0;
 		case WM_DESTROY:
 			if (st && st->font) { DeleteObject(st->font); st->font = nullptr; }
+			if (st && st->fontBold) { DeleteObject(st->fontBold); st->fontBold = nullptr; }
 			// Bangunkan modal loop tanpa mematikan app (WM_NULL diabaikan dispatcher).
 			PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
 			return 0;
@@ -3279,10 +3372,10 @@ namespace {
 		st.hInst = hInst;
 		HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"SenMoneyAuxDlg",
 			L"Split transaction", WS_POPUP | WS_CAPTION | WS_SYSMENU,
-			CW_USEDEFAULT, CW_USEDEFAULT, 540, 300, parent, nullptr, hInst, &st);
+			CW_USEDEFAULT, CW_USEDEFAULT, 580, 340, parent, nullptr, hInst, &st);
 		if (!dlg) return std::nullopt;
 		EnableWindow(parent, FALSE);
-		center_on_parent(dlg, parent, 540, 300);
+		center_on_parent(dlg, parent, 580, 340);
 		run_modal_dlg(dlg);
 		EnableWindow(parent, TRUE);
 		SetFocus(parent);
@@ -3300,10 +3393,10 @@ namespace {
 		st.hInst = hInst;
 		HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"SenMoneyAuxDlg",
 			L"Set category", WS_POPUP | WS_CAPTION | WS_SYSMENU,
-			CW_USEDEFAULT, CW_USEDEFAULT, 380, 160, parent, nullptr, hInst, &st);
+			CW_USEDEFAULT, CW_USEDEFAULT, 480, 210, parent, nullptr, hInst, &st);
 		if (!dlg) return -1;
 		EnableWindow(parent, FALSE);
-		center_on_parent(dlg, parent, 380, 160);
+		center_on_parent(dlg, parent, 480, 210);
 		run_modal_dlg(dlg);
 		EnableWindow(parent, TRUE);
 		SetFocus(parent);

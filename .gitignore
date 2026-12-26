@@ -363,3 +363,7 @@ MigrationBackup/
 FodyWeavers.xsd
 
 .devin/
+
+# App runtime data (juga disimpan di %APPDATA%/Sen-Money di luar repo)
+*.csv
+*.bak
