@@ -9,6 +9,7 @@
 
 #include <commctrl.h>
 #include <commdlg.h>
+#include <uxtheme.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -35,6 +36,7 @@
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "uxtheme.lib")
 
 import SenMoney.appController;
 import SenMoney.expense;
@@ -105,8 +107,10 @@ namespace {
 	constexpr int ID_EDT_DATE_TO = 1045;
 	constexpr int ID_PNL_NETWORTH = 1046;
 	constexpr int ID_PNL_CHART_NW = 1047;
-	constexpr int ID_PNL_DASH = 1048;
 	constexpr int ID_LV_RECENT = 1067;
+	constexpr int ID_PNL_DASH = 1069;
+	constexpr int ID_LV_CASHFLOW = 1070;
+	constexpr int ID_BTN_THEME = 1071;
 	constexpr int ID_LV_ACCOUNTS = 1048;
 	constexpr int ID_EDT_ACC_NAME = 1049;
 	constexpr int ID_EDT_ACC_OPEN = 1050;
@@ -122,7 +126,6 @@ namespace {
 	constexpr int ID_EDT_GOAL_DEADLINE = 1058;
 	constexpr int ID_BTN_GOAL_ADD = 1059;
 	constexpr int ID_BTN_GOAL_DEL = 1060;
-	constexpr int ID_LV_CASHFLOW = 1061;
 	constexpr int IDM_CTX_EDIT = 2001;
 	constexpr int IDM_CTX_DUP = 2002;
 	constexpr int IDM_CTX_DEL = 2003;
@@ -130,13 +133,45 @@ namespace {
 	constexpr int IDM_CTX_SETACC = 2005;
 
 	struct Theme {
-		COLORREF bgApp{ RGB(241, 245, 249) };
-		COLORREF bgCard{ RGB(255, 255, 255) };
-		COLORREF border{ RGB(203, 213, 225) };
-		COLORREF textMain{ RGB(15, 23, 42) };
-		COLORREF textMuted{ RGB(71, 85, 105) };
+		bool dark{};
+		COLORREF bgApp{};
+		COLORREF bgCard{};
+		COLORREF bgEdit{};
+		COLORREF border{};
+		COLORREF textMain{};
+		COLORREF textMuted{};
+		COLORREF track{};
 		HBRUSH brApp{};
 		HBRUSH brCard{};
+		HBRUSH brEdit{};
+
+		void apply(bool d) {
+			dark = d;
+			if (dark) {
+				bgApp = RGB(2, 6, 23);
+				bgCard = RGB(15, 23, 42);
+				bgEdit = RGB(30, 41, 59);
+				border = RGB(51, 65, 85);
+				textMain = RGB(226, 232, 240);
+				textMuted = RGB(148, 163, 184);
+				track = RGB(51, 65, 85);
+			}
+			else {
+				bgApp = RGB(241, 245, 249);
+				bgCard = RGB(255, 255, 255);
+				bgEdit = RGB(255, 255, 255);
+				border = RGB(203, 213, 225);
+				textMain = RGB(15, 23, 42);
+				textMuted = RGB(71, 85, 105);
+				track = RGB(226, 232, 240);
+			}
+			if (brApp)  DeleteObject(brApp);
+			if (brCard) DeleteObject(brCard);
+			if (brEdit) DeleteObject(brEdit);
+			brApp = CreateSolidBrush(bgApp);
+			brCard = CreateSolidBrush(bgCard);
+			brEdit = CreateSolidBrush(bgEdit);
+		}
 	};
 
 	struct UiHandles {
@@ -192,6 +227,7 @@ namespace {
 		HWND btnReset{};
 		HWND btnSplit{};
 		HWND btnPdf{};
+		HWND btnTheme{};
 
 		// Tab 0: Ledger & Chart
 		HWND listExpenses{};
@@ -328,6 +364,7 @@ namespace {
 		std::string descComplSig{};
 		std::string accComplSig{};
 		HWND mainHwnd{};
+		HINSTANCE hInstance{};
 	};
 
 	AppRuntime g_app{};
@@ -833,6 +870,132 @@ namespace {
 		if (app.ui.status) {
 			SendMessageW(app.ui.status, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(msg));
 		}
+	}
+
+	// ---------- Theme (light/dark) ----------
+
+	std::filesystem::path ui_config_path(const AppRuntime& app) {
+		return app.controller->csvPath().parent_path() / L"ui.cfg";
+	}
+
+	bool load_dark_pref(const AppRuntime& app) {
+		std::ifstream f(ui_config_path(app));
+		std::string line;
+		while (std::getline(f, line)) {
+			if (line.rfind("dark=", 0) == 0) return line.back() == '1';
+		}
+		return false;
+	}
+
+	void save_dark_pref(AppRuntime& app, bool dark) {
+		std::ofstream f(ui_config_path(app), std::ios::trunc);
+		if (f) f << "dark=" << (dark ? 1 : 0) << "\n";
+	}
+
+	BOOL CALLBACK theme_child_proc(HWND child, LPARAM lp) {
+		const bool dark = *reinterpret_cast<bool*>(lp);
+		wchar_t cls[64]{};
+		GetClassNameW(child, cls, 64);
+		if (dark) {
+			if (_wcsicmp(cls, WC_LISTVIEWW) == 0 || _wcsicmp(cls, WC_TABCONTROLW) == 0)
+				SetWindowTheme(child, L"DarkMode_Explorer", nullptr);
+			else
+				SetWindowTheme(child, L"", nullptr);
+		}
+		else {
+			SetWindowTheme(child, nullptr, nullptr);
+		}
+		return TRUE;
+	}
+
+	// Terapkan tema ke semua child control + cat window; panggil setelah theme.apply().
+	void apply_theme_runtime(HWND root, bool dark) {
+		EnumChildWindows(root, theme_child_proc, reinterpret_cast<LPARAM>(&dark));
+		InvalidateRect(root, nullptr, TRUE);
+	}
+
+	// ---------- Toast notification ----------
+
+	constexpr wchar_t kToastClass[] = L"SenMoneyToast";
+
+	LRESULT CALLBACK toast_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+		switch (msg) {
+		case WM_PAINT: {
+			PAINTSTRUCT ps{};
+			HDC hdc = BeginPaint(h, &ps);
+			RECT rc{}; GetClientRect(h, &rc);
+			HBRUSH br = CreateSolidBrush(RGB(15, 23, 42));
+			FillRect(hdc, &rc, br);
+			DeleteObject(br);
+			FrameRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+			InflateRect(&rc, -1, -1);
+			const std::wstring* text = reinterpret_cast<std::wstring*>(
+				GetWindowLongPtrW(h, GWLP_USERDATA));
+			SetBkMode(hdc, TRANSPARENT);
+			SetTextColor(hdc, RGB(226, 232, 240));
+			HFONT f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+				DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+				DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+			HFONT old = static_cast<HFONT>(SelectObject(hdc, f));
+			if (text) DrawTextW(hdc, text->c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+			SelectObject(hdc, old);
+			DeleteObject(f);
+			EndPaint(h, &ps);
+			return 0;
+		}
+		case WM_TIMER:
+			DestroyWindow(h);
+			return 0;
+		case WM_NCDESTROY: {
+			auto* text = reinterpret_cast<std::wstring*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+			delete text;
+			SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+			return DefWindowProcW(h, msg, wp, lp);
+		}
+		}
+		return DefWindowProcW(h, msg, wp, lp);
+	}
+
+	void ensure_toast_class(HINSTANCE hInst) {
+		static bool registered = false;
+		if (registered) return;
+		WNDCLASSW wc{};
+		wc.lpfnWndProc = toast_proc;
+		wc.hInstance = hInst;
+		wc.lpszClassName = kToastClass;
+		wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+		RegisterClassW(&wc);
+		registered = true;
+	}
+
+	// Toast melayang di pojok kanan-bawah jendela utama; auto-hilang ~3 detik.
+	void notify_toast(AppRuntime& app, const std::wstring& text) {
+		if (!app.mainHwnd || !app.hInstance) return;
+		ensure_toast_class(app.hInstance);
+		HDC hdc = GetDC(app.mainHwnd);
+		HFONT f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+			DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+			DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+		HFONT old = static_cast<HFONT>(SelectObject(hdc, f));
+		SIZE sz{};
+		GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.size()), &sz);
+		SelectObject(hdc, old);
+		DeleteObject(f);
+		ReleaseDC(app.mainHwnd, hdc);
+		const int w = static_cast<int>(std::clamp<LONG>(sz.cx + 36, 200, 460));
+		const int h = 38;
+		RECT wr{};
+		GetWindowRect(app.mainHwnd, &wr);
+		const int x = wr.right - w - 18;
+		const int y = wr.bottom - h - 56;
+		HWND toast = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+			kToastClass, nullptr, WS_POPUP, x, y, w, h, nullptr, nullptr,
+			app.hInstance, nullptr);
+		if (!toast) return;
+		SetWindowLongPtrW(toast, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(new std::wstring(text)));
+		SetTimer(toast, 1, 3000, nullptr);
+		ShowWindow(toast, SW_SHOW);
+		UpdateWindow(toast);
 	}
 
 	// Muat goal terpilih ke form inline; editingGoal menandai target update
@@ -1836,7 +1999,7 @@ namespace {
 
 			const int trackY = y + 20;
 			RECT track{ barLeft, trackY, barLeft + barMaxW, trackY + 12 };
-			HBRUSH brTrack = CreateSolidBrush(RGB(226, 232, 240));
+			HBRUSH brTrack = CreateSolidBrush(app.ui.theme.track);
 			FillRect(mem, &track, brTrack);
 			DeleteObject(brTrack);
 
@@ -1918,7 +2081,7 @@ namespace {
 		TextOutW(mem, 4, top - 8, yMax, static_cast<int>(wcslen(yMax)));
 		TextOutW(mem, 4, (top + bottom) / 2 - 8, yMid, static_cast<int>(wcslen(yMid)));
 
-		HPEN gridPen = CreatePen(PS_DOT, 1, RGB(226, 232, 240));
+		HPEN gridPen = CreatePen(PS_DOT, 1, app.ui.theme.track);
 		SelectObject(mem, gridPen);
 		MoveToEx(mem, left, bottom, nullptr); LineTo(mem, right, bottom);
 		MoveToEx(mem, left, top, nullptr);    LineTo(mem, left, bottom);
@@ -2058,7 +2221,7 @@ namespace {
 		TextOutW(mem, 4, top - 6, yTop, static_cast<int>(wcslen(yTop)));
 		TextOutW(mem, 4, bottom - 6, yBot, static_cast<int>(wcslen(yBot)));
 
-		HPEN gridPen = CreatePen(PS_DOT, 1, RGB(226, 232, 240));
+		HPEN gridPen = CreatePen(PS_DOT, 1, app.ui.theme.track);
 		SelectObject(mem, gridPen);
 		MoveToEx(mem, left, bottom, nullptr); LineTo(mem, right, bottom);
 		MoveToEx(mem, left, top, nullptr);    LineTo(mem, left, bottom);
@@ -2242,7 +2405,7 @@ namespace {
 
 			const int barTop = y + rowH - barH - 6;
 			RECT barBg{ 14, barTop, std::max(80, w - 18), barTop + barH };
-			HBRUSH brTrack = CreateSolidBrush(RGB(226, 232, 240));
+			HBRUSH brTrack = CreateSolidBrush(app.ui.theme.track);
 			FillRect(mem, &barBg, brTrack);
 			DeleteObject(brTrack);
 
@@ -2509,7 +2672,7 @@ namespace {
 				// mini bar di kanan kolom
 				const int barX = budX + budW - barW;
 				RECT track{ barX, ry + 4, barX + barW, ry + 4 + 10 };
-				HBRUSH brT = CreateSolidBrush(RGB(226, 232, 240));
+				HBRUSH brT = CreateSolidBrush(app.ui.theme.track);
 				FillRect(mem, &track, brT);
 				DeleteObject(brT);
 				const int fillW = static_cast<int>(std::clamp(ratio, 0.0, 1.0) * barW);
@@ -2932,11 +3095,12 @@ namespace {
 		const int rowB3Y = rowB2Y + ctlH + 6;
 		const int sbw = 58;
 		const int sgap = 6;
-		const int secondaryCount = 8;
+		const int secondaryCount = 9;
 		HWND secondaryBtns[secondaryCount]{
 			app.ui.btnUndo, app.ui.btnRedo,
 			app.ui.btnSave, app.ui.btnReload,
-			app.ui.btnExport, app.ui.btnImport, app.ui.btnReset, app.ui.btnPdf
+			app.ui.btnExport, app.ui.btnImport, app.ui.btnReset, app.ui.btnPdf,
+			app.ui.btnTheme
 		};
 		for (int i = 0; i < secondaryCount; ++i) {
 			SetWindowPos(secondaryBtns[i], nullptr, pad + i * (sbw + sgap), rowB3Y, sbw, ctlH, SWP_NOZORDER);
@@ -3574,6 +3738,9 @@ namespace {
 		app.dirty = true; app.editingIndex.reset();
 		append_audit_log(app.controller->csvPath(), "DELETE", firstDesc + (idxs.size() > 1 ? " x" + std::to_string(idxs.size()) : ""));
 		sync_month_combo(app); rebuild_workbench(app);
+		wchar_t tmsg[96]{};
+		swprintf_s(tmsg, idxs.size() > 1 ? L"Deleted %zu transactions." : L"Transaction deleted.", idxs.size());
+		notify_toast(app, tmsg);
 		return true;
 	}
 
@@ -4127,6 +4294,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 	if (g_app.ui.fontKpi)  DeleteObject(g_app.ui.fontKpi);
 	if (g_app.ui.theme.brApp)  DeleteObject(g_app.ui.theme.brApp);
 	if (g_app.ui.theme.brCard) DeleteObject(g_app.ui.theme.brCard);
+	if (g_app.ui.theme.brEdit) DeleteObject(g_app.ui.theme.brEdit);
 	g_app.controller.reset();
 	return static_cast<int>(msg.wParam);
 }
@@ -4173,6 +4341,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		auto* app = get_runtime(hWnd);
 		if (!app || !app->controller) return -1;
 		app->mainHwnd = hWnd;
+		app->hInstance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hWnd, GWLP_HINSTANCE));
 		app->controller->loadExpenses();
 		load_budgets_csv(*app);
 		load_fx_rates(*app);
@@ -4186,8 +4355,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			append_audit_log(app->controller->csvPath(), "WARN_CENTS_SELF_CHECK", "integrity check failed");
 		}
 
-		app->ui.theme.brApp = CreateSolidBrush(app->ui.theme.bgApp);
-		app->ui.theme.brCard = CreateSolidBrush(app->ui.theme.bgCard);
+		app->ui.theme.apply(load_dark_pref(*app));
 
 		const UINT dpi = GetDpiForWindow(hWnd);
 		const int sBody = -MulDiv(10, static_cast<int>(dpi), 96);
@@ -4282,6 +4450,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.btnReset = make_ctl(hWnd, L"BUTTON", L"Reset", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_RESET, hInst);
 		ui.btnSplit = make_ctl(hWnd, L"BUTTON", L"Split", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_SPLIT, hInst);
 		ui.btnPdf = make_ctl(hWnd, L"BUTTON", L"PDF", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_PDF, hInst);
+		ui.btnTheme = make_ctl(hWnd, L"BUTTON", L"Theme", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_THEME, hInst);
+		SetWindowTextW(ui.btnTheme, app->ui.theme.dark ? L"Light" : L"Dark");
 
 		ui.tab = make_ctl(hWnd, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, ID_TAB_MAIN, hInst);
 		const wchar_t* tabs[] = {
@@ -4509,6 +4679,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		}
 
 		sync_month_combo(*app);
+		apply_theme_runtime(hWnd, app->ui.theme.dark);
 		layout_controls(hWnd, *app);
 		rebuild_workbench(*app);
 		return 0;
@@ -4551,6 +4722,22 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			SetBkColor(hdc, app->ui.theme.bgApp);
 			SetTextColor(hdc, app->ui.theme.textMain);
 			return reinterpret_cast<LRESULT>(app->ui.theme.brApp);
+		}
+		break;
+	}
+	case WM_CTLCOLOREDIT:
+	case WM_CTLCOLORLISTBOX:
+	case WM_CTLCOLORBTN: {
+		auto* app = get_runtime(hWnd);
+		if (app && app->ui.theme.dark) {
+			HDC hdc = reinterpret_cast<HDC>(wParam);
+			HWND ctl = reinterpret_cast<HWND>(lParam);
+			wchar_t cls[32]{};
+			GetClassNameW(ctl, cls, 32);
+			const bool isBtn = _wcsicmp(cls, L"BUTTON") == 0;
+			SetBkColor(hdc, isBtn ? app->ui.theme.bgCard : app->ui.theme.bgEdit);
+			SetTextColor(hdc, app->ui.theme.textMain);
+			return reinterpret_cast<LRESULT>(isBtn ? app->ui.theme.brCard : app->ui.theme.brEdit);
 		}
 		break;
 	}
@@ -4759,6 +4946,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					sync_month_combo(*app); rebuild_workbench(*app);
 					const std::wstring ok = L"Added: " + utf8_to_wide(e.description);
 					set_status(*app, ok.c_str());
+					notify_toast(*app, ok);
 				}
 				return 0;
 			}
@@ -4784,6 +4972,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					sync_month_combo(*app); rebuild_workbench(*app);
 					const std::wstring ok = L"Updated: " + utf8_to_wide(updated.description);
 					set_status(*app, ok.c_str());
+					notify_toast(*app, ok);
 				}
 				return 0;
 			}
@@ -4811,6 +5000,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 						append_audit_log(app->controller->csvPath(), "SPLIT", orig.description);
 						sync_month_combo(*app); rebuild_workbench(*app);
 						set_status(*app, L"Transaction split into parts.");
+						notify_toast(*app, L"Transaction split into parts.");
 					}
 				}
 				return 0;
@@ -4818,7 +5008,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			if (wmId == ID_BTN_PDF) {
 				if (export_report_pdf(hWnd, *app)) {
 					set_status(*app, L"PDF report exported.");
+					notify_toast(*app, L"PDF report exported.");
 				}
+				return 0;
+			}
+			if (wmId == ID_BTN_THEME) {
+				const bool dark = !app->ui.theme.dark;
+				app->ui.theme.apply(dark);
+				save_dark_pref(*app, dark);
+				apply_theme_runtime(hWnd, dark);
+				SetWindowTextW(app->ui.btnTheme, dark ? L"Light" : L"Dark");
+				set_status(*app, dark ? L"Dark mode enabled." : L"Light mode enabled.");
+				notify_toast(*app, dark ? L"Dark mode enabled." : L"Light mode enabled.");
 				return 0;
 			}
 			if (wmId == IDM_CTX_SETCAT) {
@@ -4845,6 +5046,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					app->dirty = true; app->editingIndex.reset();
 					append_audit_log(app->controller->csvPath(), "SETCAT", "rows=" + std::to_string(changed));
 					sync_month_combo(*app); rebuild_workbench(*app);
+					wchar_t tmsg[96]{};
+					swprintf_s(tmsg, changed > 1 ? L"Category updated on %zu rows." : L"Category updated.", changed);
+					notify_toast(*app, tmsg);
 				}
 				return 0;
 			}
@@ -4880,6 +5084,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 						accU8 + " rows=" + std::to_string(changed));
 					sync_month_combo(*app); rebuild_workbench(*app);
 					set_status(*app, L"Account updated on selected rows.");
+					notify_toast(*app, L"Account updated on selected rows.");
 				}
 				return 0;
 			}
@@ -4948,6 +5153,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				if (ok) { app->dirty = false; rebuild_workbench(*app); }
 				MessageBoxW(hWnd, ok ? L"Saved (atomic + .bak) to expenses.csv" : L"Failed to save CSV",
 					L"Sen-Money", ok ? (MB_OK | MB_ICONINFORMATION) : (MB_OK | MB_ICONERROR));
+				if (ok) notify_toast(*app, L"Saved to expenses.csv");
 				return 0;
 			}
 			if (wmId == ID_BTN_RESET) {
@@ -5012,7 +5218,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				return 0;
 			}
 			if (wmId == ID_BTN_EXPORT) {
-				if (export_transactions_file(hWnd, *app->controller)) set_status(*app, L"Transactions exported.");
+				if (export_transactions_file(hWnd, *app->controller)) {
+					set_status(*app, L"Transactions exported.");
+					notify_toast(*app, L"Transactions exported.");
+				}
 				return 0;
 			}
 			if (wmId == ID_BTN_IMPORT) {
@@ -5039,6 +5248,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					wchar_t msg[96]{};
 					swprintf_s(msg, L"Import done: %d rows added.", n);
 					set_status(*app, msg);
+					notify_toast(*app, msg);
 				}
 				return 0;
 			}
@@ -5056,6 +5266,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					save_budgets_csv(*app);
 					rebuild_workbench(*app);
 					set_status(*app, L"Category budgets saved to budgets.csv.");
+					notify_toast(*app, L"Category budgets saved.");
 				}
 				return 0;
 			}
@@ -5153,6 +5364,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					set_status(*app, usedCurrent
 						? L"Account updated (opening back-computed from current balance)."
 						: L"Account updated.");
+					notify_toast(*app, L"Account updated.");
 					return 0;
 				}
 				app->editingAccount.reset();
@@ -5185,6 +5397,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				set_status(*app, usedCurrent
 					? L"Account saved (opening back-computed from current balance)."
 					: L"Account saved.");
+				notify_toast(*app, L"Account saved.");
 				return 0;
 			}
 			if (wmId == ID_BTN_ACC_EDIT) {
@@ -5261,6 +5474,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					SetWindowTextW(app->ui.edtGoalName, L"");
 					rebuild_workbench(*app);
 					set_status(*app, L"Goal updated.");
+					notify_toast(*app, L"Goal updated.");
 					return 0;
 				}
 				app->editingGoal.reset();
@@ -5287,6 +5501,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 				++app->auxRevision;
 				SetWindowTextW(app->ui.edtGoalName, L"");
 				rebuild_workbench(*app);
+				notify_toast(*app, L"Goal saved.");
 				return 0;
 			}
 			if (wmId == ID_BTN_GOAL_EDIT) {
