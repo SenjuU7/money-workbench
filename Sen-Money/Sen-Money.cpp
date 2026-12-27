@@ -111,7 +111,6 @@ namespace {
 	constexpr int ID_LV_RECENT = 1067;
 	constexpr int ID_PNL_DASH = 1069;
 	constexpr int ID_LV_CASHFLOW = 1070;
-	constexpr int ID_BTN_THEME = 1071;
 	constexpr int ID_EDT_GOAL_SAVEMO = 1072;
 	constexpr int ID_EDT_ACCOUNT_TO = 1073;
 	constexpr int ID_LV_ACCOUNTS = 1048;
@@ -136,7 +135,6 @@ namespace {
 	constexpr int IDM_CTX_SETACC = 2005;
 
 	struct Theme {
-		bool dark{};
 		COLORREF bgApp{};
 		COLORREF bgCard{};
 		COLORREF bgEdit{};
@@ -148,26 +146,14 @@ namespace {
 		HBRUSH brCard{};
 		HBRUSH brEdit{};
 
-		void apply(bool d) {
-			dark = d;
-			if (dark) {
-				bgApp = RGB(2, 6, 23);
-				bgCard = RGB(15, 23, 42);
-				bgEdit = RGB(30, 41, 59);
-				border = RGB(51, 65, 85);
-				textMain = RGB(226, 232, 240);
-				textMuted = RGB(148, 163, 184);
-				track = RGB(51, 65, 85);
-			}
-			else {
-				bgApp = RGB(241, 245, 249);
-				bgCard = RGB(255, 255, 255);
-				bgEdit = RGB(255, 255, 255);
-				border = RGB(203, 213, 225);
-				textMain = RGB(15, 23, 42);
-				textMuted = RGB(71, 85, 105);
-				track = RGB(226, 232, 240);
-			}
+		void apply() {
+			bgApp = RGB(241, 245, 249);
+			bgCard = RGB(255, 255, 255);
+			bgEdit = RGB(255, 255, 255);
+			border = RGB(203, 213, 225);
+			textMain = RGB(15, 23, 42);
+			textMuted = RGB(71, 85, 105);
+			track = RGB(226, 232, 240);
 			if (brApp)  DeleteObject(brApp);
 			if (brCard) DeleteObject(brCard);
 			if (brEdit) DeleteObject(brEdit);
@@ -232,7 +218,6 @@ namespace {
 		HWND btnReset{};
 		HWND btnSplit{};
 		HWND btnPdf{};
-		HWND btnTheme{};
 
 		// Tab 0: Ledger & Chart
 		HWND listExpenses{};
@@ -467,6 +452,15 @@ namespace {
 		wchar_t tail[8]{};
 		swprintf_s(tail, L".%02llu", static_cast<unsigned long long>(rem));
 		return (neg ? L"-" : L"") + grouped + tail;
+	}
+
+	// Format compact untuk IDR: 1.2M / 850K / 940 — dipakai label proyeksi.
+	std::wstring format_compact_idr_w(double idr) {
+		wchar_t buf[24]{};
+		if (idr >= 1e6) swprintf_s(buf, L"%.1fM", idr / 1e6);
+		else if (idr >= 1e3) swprintf_s(buf, L"%.0fK", idr / 1e3);
+		else swprintf_s(buf, L"%.0f", idr);
+		return buf;
 	}
 
 	// Reformat ribuan live. Murni digit -> langsung dikelompokkan.
@@ -885,48 +879,6 @@ namespace {
 		if (app.ui.status) {
 			SendMessageW(app.ui.status, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(msg));
 		}
-	}
-
-	// ---------- Theme (light/dark) ----------
-
-	std::filesystem::path ui_config_path(const AppRuntime& app) {
-		return app.controller->csvPath().parent_path() / L"ui.cfg";
-	}
-
-	bool load_dark_pref(const AppRuntime& app) {
-		std::ifstream f(ui_config_path(app));
-		std::string line;
-		while (std::getline(f, line)) {
-			if (line.rfind("dark=", 0) == 0) return line.back() == '1';
-		}
-		return false;
-	}
-
-	void save_dark_pref(AppRuntime& app, bool dark) {
-		std::ofstream f(ui_config_path(app), std::ios::trunc);
-		if (f) f << "dark=" << (dark ? 1 : 0) << "\n";
-	}
-
-	BOOL CALLBACK theme_child_proc(HWND child, LPARAM lp) {
-		const bool dark = *reinterpret_cast<bool*>(lp);
-		wchar_t cls[64]{};
-		GetClassNameW(child, cls, 64);
-		if (dark) {
-			if (_wcsicmp(cls, WC_LISTVIEWW) == 0 || _wcsicmp(cls, WC_TABCONTROLW) == 0)
-				SetWindowTheme(child, L"DarkMode_Explorer", nullptr);
-			else
-				SetWindowTheme(child, L"", nullptr);
-		}
-		else {
-			SetWindowTheme(child, nullptr, nullptr);
-		}
-		return TRUE;
-	}
-
-	// Terapkan tema ke semua child control + cat window; panggil setelah theme.apply().
-	void apply_theme_runtime(HWND root, bool dark) {
-		EnumChildWindows(root, theme_child_proc, reinterpret_cast<LPARAM>(&dark));
-		InvalidateRect(root, nullptr, TRUE);
 	}
 
 	// ---------- Toast notification ----------
@@ -1829,9 +1781,18 @@ namespace {
 				ListView_SetItemText(app.ui.listGoals, row, 1, tgtW.data());
 				std::wstring svW = format_cents_w(g.savedCents);
 				ListView_SetItemText(app.ui.listGoals, row, 2, svW.data());
-				// Save/mo: override user atau "auto" (rata-rata net historis).
-				std::wstring smoW = (g.monthlySaveCents > 0)
-					? format_cents_w(g.monthlySaveCents) : L"auto";
+				// Save/mo: override user, atau "auto <rate>" — rate = rata-rata
+				// net bulanan (basis sama dgn Cash-Flow Forecast).
+				std::wstring smoW;
+				if (g.monthlySaveCents > 0) {
+					smoW = format_cents_w(g.monthlySaveCents);
+				}
+				else if (ev.monthlyNetCents > 0.0) {
+					smoW = L"auto " + format_compact_idr_w(ev.monthlyNetCents / 100.0);
+				}
+				else {
+					smoW = L"auto";
+				}
 				ListView_SetItemText(app.ui.listGoals, row, 3, smoW.data());
 				wchar_t pctBuf[24]{};
 				swprintf_s(pctBuf, L"%.0f%%", ev.progressPct);
@@ -1858,27 +1819,25 @@ namespace {
 					else {
 						int lateMo = 0;
 						if (g.deadline.ok() && ev.projectedDate && ev.projectedDate->ok()) {
-							const auto& p = *ev.projectedDate;
-							lateMo = (static_cast<int>(p.year()) * 12 + static_cast<unsigned>(p.month()))
-								- (static_cast<int>(g.deadline.year()) * 12 + static_cast<unsigned>(g.deadline.month()));
+							// Selisih dalam hari -> bulan (30.44 hari/bln), tanggal
+							// yang sama dengan kolom Projected & Deadline.
+							const auto pDays = std::chrono::sys_days{ *ev.projectedDate };
+							const auto dDays = std::chrono::sys_days{ g.deadline };
+							lateMo = static_cast<int>(std::lround(
+								static_cast<double>((pDays - dDays).count()) / 30.4375));
 							if (lateMo < 0) lateMo = 0;
 						}
 						// Sinkron dgn deadline: kalau Behind, tampilkan laju tabung
 						// yang dibutuhkan per bulan agar tepat waktu.
 						if (lateMo > 0 && g.deadline.ok()) {
-							const auto tdy = std::chrono::year_month_day{ today };
-							const int curIdx = static_cast<int>(tdy.year()) * 12 + static_cast<unsigned>(tdy.month());
-							const int dlIdx = static_cast<int>(g.deadline.year()) * 12 + static_cast<unsigned>(g.deadline.month());
-							const int monthsLeft = dlIdx - curIdx;
+							const auto dlDays = std::chrono::sys_days{ g.deadline };
+							const double monthsLeft = std::max(0.0,
+								static_cast<double>((dlDays - today).count()) / 30.4375);
 							const std::int64_t remaining = g.targetCents - g.savedCents;
-							if (monthsLeft > 0 && remaining > 0) {
-								const double req = static_cast<double>(remaining) / static_cast<double>(monthsLeft);
-								const double idr = req / 100.0;
-								wchar_t reqBuf[24]{};
-								if (idr >= 1e6) swprintf_s(reqBuf, L"%.1fM", idr / 1e6);
-								else if (idr >= 1e3) swprintf_s(reqBuf, L"%.0fK", idr / 1e3);
-								else swprintf_s(reqBuf, L"%.0f", idr);
-								swprintf_s(sb, L"Behind ~%dmo (need %s/mo)", lateMo, reqBuf);
+							if (monthsLeft > 0.05 && remaining > 0) {
+								const double req = static_cast<double>(remaining) / monthsLeft;
+								const std::wstring reqW = format_compact_idr_w(req / 100.0);
+								swprintf_s(sb, L"Behind ~%dmo (need %s/mo)", lateMo, reqW.c_str());
 							}
 							else swprintf_s(sb, L"Behind ~%dmo", lateMo);
 						}
@@ -3389,12 +3348,11 @@ namespace {
 		const int rowB3Y = rowB2Y + ctlH + 6;
 		const int sbw = 58;
 		const int sgap = 6;
-		const int secondaryCount = 9;
+		const int secondaryCount = 8;
 		HWND secondaryBtns[secondaryCount]{
 			app.ui.btnUndo, app.ui.btnRedo,
 			app.ui.btnSave, app.ui.btnReload,
-			app.ui.btnExport, app.ui.btnImport, app.ui.btnReset, app.ui.btnPdf,
-			app.ui.btnTheme
+			app.ui.btnExport, app.ui.btnImport, app.ui.btnReset, app.ui.btnPdf
 		};
 		for (int i = 0; i < secondaryCount; ++i) {
 			SetWindowPos(secondaryBtns[i], nullptr, pad + i * (sbw + sgap), rowB3Y, sbw, ctlH, SWP_NOZORDER);
@@ -4677,7 +4635,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			append_audit_log(app->controller->csvPath(), "WARN_CENTS_SELF_CHECK", "integrity check failed");
 		}
 
-		app->ui.theme.apply(load_dark_pref(*app));
+		app->ui.theme.apply();
 
 		const UINT dpi = GetDpiForWindow(hWnd);
 		const int sBody = -MulDiv(10, static_cast<int>(dpi), 96);
@@ -4777,8 +4735,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		ui.btnReset = make_ctl(hWnd, L"BUTTON", L"Reset", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_RESET, hInst);
 		ui.btnSplit = make_ctl(hWnd, L"BUTTON", L"Split", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_SPLIT, hInst);
 		ui.btnPdf = make_ctl(hWnd, L"BUTTON", L"PDF", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_PDF, hInst);
-		ui.btnTheme = make_ctl(hWnd, L"BUTTON", L"Theme", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, ID_BTN_THEME, hInst);
-		SetWindowTextW(ui.btnTheme, app->ui.theme.dark ? L"Light" : L"Dark");
 
 		ui.tab = make_ctl(hWnd, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, ID_TAB_MAIN, hInst);
 		const wchar_t* tabs[] = {
@@ -5009,7 +4965,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		}
 
 		sync_month_combo(*app);
-		apply_theme_runtime(hWnd, app->ui.theme.dark);
 		layout_controls(hWnd, *app);
 		rebuild_workbench(*app);
 		return 0;
@@ -5052,22 +5007,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 			SetBkColor(hdc, app->ui.theme.bgApp);
 			SetTextColor(hdc, app->ui.theme.textMain);
 			return reinterpret_cast<LRESULT>(app->ui.theme.brApp);
-		}
-		break;
-	}
-	case WM_CTLCOLOREDIT:
-	case WM_CTLCOLORLISTBOX:
-	case WM_CTLCOLORBTN: {
-		auto* app = get_runtime(hWnd);
-		if (app && app->ui.theme.dark) {
-			HDC hdc = reinterpret_cast<HDC>(wParam);
-			HWND ctl = reinterpret_cast<HWND>(lParam);
-			wchar_t cls[32]{};
-			GetClassNameW(ctl, cls, 32);
-			const bool isBtn = _wcsicmp(cls, L"BUTTON") == 0;
-			SetBkColor(hdc, isBtn ? app->ui.theme.bgCard : app->ui.theme.bgEdit);
-			SetTextColor(hdc, app->ui.theme.textMain);
-			return reinterpret_cast<LRESULT>(isBtn ? app->ui.theme.brCard : app->ui.theme.brEdit);
 		}
 		break;
 	}
@@ -5363,16 +5302,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 					set_status(*app, L"PDF report exported.");
 					notify_toast(*app, L"PDF report exported.");
 				}
-				return 0;
-			}
-			if (wmId == ID_BTN_THEME) {
-				const bool dark = !app->ui.theme.dark;
-				app->ui.theme.apply(dark);
-				save_dark_pref(*app, dark);
-				apply_theme_runtime(hWnd, dark);
-				SetWindowTextW(app->ui.btnTheme, dark ? L"Light" : L"Dark");
-				set_status(*app, dark ? L"Dark mode enabled." : L"Light mode enabled.");
-				notify_toast(*app, dark ? L"Dark mode enabled." : L"Light mode enabled.");
 				return 0;
 			}
 			if (wmId == IDM_CTX_SETCAT) {
