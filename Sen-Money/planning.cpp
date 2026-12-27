@@ -197,21 +197,43 @@ GoalEvaluation evaluate_goal(
 		g.monthlyNetCents = static_cast<double>(goal.monthlySaveCents);
 	}
 
-	// net per bulan kalender
+	// net per bulan kalender (skip transfer & bulan di masa depan —
+	// transaksi terjadwal belum tentu terealisasi).
+	const auto tdyYmd = std::chrono::year_month_day{ today };
+	const int curKey = static_cast<int>(tdyYmd.year()) * 12 + static_cast<unsigned>(tdyYmd.month()) - 1;
 	std::map<int, std::int64_t> monthNet; // key = year*12 + (month-1)
 	for (const auto& e : items) {
 		if (!e.date.ok() || e.kind == EntryKind::Transfer) continue;
 		const int key = static_cast<int>(e.date.year()) * 12 + static_cast<unsigned>(e.date.month()) - 1;
+		if (key > curKey) continue;
 		monthNet[key] += is_income(e) ? e.amountCents : -e.amountCents;
 	}
 	if (monthNet.empty() && goal.monthlySaveCents <= 0) {
 		g.monthsNeeded = -1;
 		return g;
 	}
-	double sum = 0.0;
-	for (const auto& [k, v] : monthNet) sum += static_cast<double>(v);
+	// Rata-rata laju tabung: bulan selesai dihitung penuh; bulan berjalan
+	// di-annualize (net s.d. hari ini / fraksi bulan berjalan) supaya bulan
+	// parsial tidak dianggap sebagai bulan penuh.
+	double numer = 0.0;
+	double denom = 0.0;
+	bool haveCur = false;
+	double curNet = 0.0;
+	for (const auto& [k, v] : monthNet) {
+		if (k == curKey) { haveCur = true; curNet = static_cast<double>(v); }
+		else { numer += static_cast<double>(v); ++denom; }
+	}
+	if (haveCur) {
+		const unsigned dim = static_cast<unsigned>(days_in_month_gregorian(
+			static_cast<int>(tdyYmd.year()), static_cast<unsigned>(tdyYmd.month())));
+		const double frac = std::clamp(
+			static_cast<double>(static_cast<unsigned>(tdyYmd.day())) / static_cast<double>(dim),
+			0.05, 1.0);
+		numer += curNet / frac;
+		denom += 1.0;
+	}
 	if (goal.monthlySaveCents <= 0) {
-		g.monthlyNetCents = sum / static_cast<double>(monthNet.size());
+		g.monthlyNetCents = (denom > 0.0) ? numer / denom : 0.0;
 	}
 
 	const std::int64_t remaining = goal.targetCents - goal.savedCents;

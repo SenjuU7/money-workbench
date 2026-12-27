@@ -104,7 +104,12 @@ bool run_cents_self_check() {
 	std::vector<Expense> empty{};
 	if (!detect_outliers(empty).empty()) return false;
 	if (!detect_duplicates(empty).empty()) return false;
-	if (!compute_category_metrics(empty).empty()) return false;
+	// compute_category_metrics selalu mengembalikan kCategoryCount entri
+	// (satu per kategori); untuk input kosong semua count harus 0.
+	const auto cmEmpty = compute_category_metrics(empty);
+	for (const auto& m : cmEmpty) {
+		if (m.count != 0 || m.sumCents != 0) return false;
+	}
 
 	// Determinism: same seed -> identical MC results
 	std::vector<Expense> sample;

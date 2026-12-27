@@ -366,11 +366,33 @@ std::vector<MonthlyCashFlow> forecast_cashflow_monthly(
 		incSeries.push_back(it == monthly.end() ? 0.0 : it->second.first);
 		expSeries.push_back(it == monthly.end() ? 0.0 : it->second.second);
 	}
-	if (incSeries.size() < 3) return out;
+	// Holt butuh >=3 titik; di bawah itu fallback proyeksi flat = rata-rata
+	// seri (level), trend 0, sigma = deviasi seri — tetap menghasilkan
+	// tabel forecast daripada kosong untuk user dengan histori pendek.
+	auto naive_fit = [](const std::vector<double>& y) {
+		HoltFit f{};
+		f.ok = true;
+		double s = 0.0;
+		for (double v : y) s += v;
+		f.level = s / static_cast<double>(y.size());
+		if (y.size() > 1) {
+			double var = 0.0;
+			for (double v : y) {
+				const double d = v - f.level;
+				var += d * d;
+			}
+			f.sigma = std::sqrt(var / static_cast<double>(y.size() - 1));
+		}
+		return f;
+	};
 
-	const HoltFit inc = holt_fit(incSeries);
-	const HoltFit exp = holt_fit(expSeries);
-	if (!inc.ok || !exp.ok) return out;
+	HoltFit inc{}, exp{};
+	if (incSeries.size() >= 3) {
+		inc = holt_fit(incSeries);
+		exp = holt_fit(expSeries);
+	}
+	if (!inc.ok) inc = naive_fit(incSeries);
+	if (!exp.ok) exp = naive_fit(expSeries);
 
 	out.reserve(static_cast<std::size_t>(H));
 	for (int h = 1; h <= H; ++h) {
