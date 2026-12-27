@@ -463,6 +463,26 @@ namespace {
 		return buf;
 	}
 
+	// Isi rounded-rect (pill) — bar chart lebih modern daripada kotak tajam.
+	void fill_rounded_rect(HDC hdc, int l, int t, int r, int b, int radius, COLORREF color) {
+		if (r <= l || b <= t) return;
+		const int rad = std::min(radius, std::min(r - l, b - t) / 2);
+		if (rad <= 0) {
+			HBRUSH br = CreateSolidBrush(color);
+			RECT rc{ l, t, r, b };
+			FillRect(hdc, &rc, br);
+			DeleteObject(br);
+			return;
+		}
+		HBRUSH br = CreateSolidBrush(color);
+		HGDIOBJ ob = SelectObject(hdc, br);
+		HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+		RoundRect(hdc, l, t, r, b, rad * 2, rad * 2);
+		SelectObject(hdc, op);
+		SelectObject(hdc, ob);
+		DeleteObject(br);
+	}
+
 	// Reformat ribuan live. Murni digit -> langsung dikelompokkan.
 	// Input dengan '.' (desimal US) atau ',' desimal (ekor 1-2 digit) dibiarkan.
 	// ',' yang ternyata pemisah ribuan salah tempat (mis. "25,0005") dibersihkan lalu dikelompokkan ulang.
@@ -2131,18 +2151,13 @@ namespace {
 			TextOutW(mem, barLeft, y, lbl, static_cast<int>(wcslen(lbl)));
 
 			const int trackY = y + 20;
-			RECT track{ barLeft, trackY, barLeft + barMaxW, trackY + 12 };
-			HBRUSH brTrack = CreateSolidBrush(app.ui.theme.track);
-			FillRect(mem, &track, brTrack);
-			DeleteObject(brTrack);
+			fill_rounded_rect(mem, barLeft, trackY, barLeft + barMaxW, trackY + 12, 6,
+				app.ui.theme.track);
 
 			const double ratio = std::abs(static_cast<double>(values[i])) / maxAbs;
 			const int barW = static_cast<int>(std::clamp(ratio, 0.0, 1.0) * static_cast<double>(barMaxW));
 			if (barW > 0) {
-				RECT bar{ barLeft, trackY, barLeft + barW, trackY + 12 };
-				HBRUSH brBar = CreateSolidBrush(kPalette[i]);
-				FillRect(mem, &bar, brBar);
-				DeleteObject(brBar);
+				fill_rounded_rect(mem, barLeft, trackY, barLeft + barW, trackY + 12, 6, kPalette[i]);
 			}
 
 			SetTextColor(mem, app.ui.theme.textMuted);
@@ -2206,18 +2221,22 @@ namespace {
 		const int top = 46;
 		const int bottom = std::max(top + 20, h - 42);
 
-		// Y-axis labels: max and mid
+		// Grid horizontal per kuartil + label sumbu-Y (nilai IDR)
 		SetTextColor(mem, app.ui.theme.textMuted);
-		wchar_t yMax[48]{}, yMid[48]{};
-		swprintf_s(yMax, L"%.0f", maxY / 100.0);
-		swprintf_s(yMid, L"%.0f", maxY / 200.0);
-		TextOutW(mem, 4, top - 8, yMax, static_cast<int>(wcslen(yMax)));
-		TextOutW(mem, 4, (top + bottom) / 2 - 8, yMid, static_cast<int>(wcslen(yMid)));
-
+		SelectObject(mem, app.ui.fontBody);
 		HPEN gridPen = CreatePen(PS_DOT, 1, app.ui.theme.track);
 		SelectObject(mem, gridPen);
-		MoveToEx(mem, left, bottom, nullptr); LineTo(mem, right, bottom);
-		MoveToEx(mem, left, top, nullptr);    LineTo(mem, left, bottom);
+		for (int k = 0; k <= 4; ++k) {
+			const int gy = bottom - static_cast<int>(k * (bottom - top) / 4);
+			MoveToEx(mem, left, gy, nullptr); LineTo(mem, right, gy);
+			const double vIdr = (maxY * (1.0 - k / 4.0)) / 100.0;
+			wchar_t yl[32]{};
+			swprintf_s(yl, L"%.0f", vIdr);
+			TextOutW(mem, 4, gy - 7, yl, static_cast<int>(wcslen(yl)));
+		}
+		// sumbu-Y kiri solid
+		SelectObject(mem, borderPen);
+		MoveToEx(mem, left, top, nullptr); LineTo(mem, left, bottom);
 
 		auto draw_series = [&](COLORREF color, int width, auto getter) {
 			HPEN p = CreatePen(PS_SOLID, width, color);
@@ -2244,6 +2263,24 @@ namespace {
 		TextOutW(mem, left + 95, bottom + 12, L"\u25A0 MA 20", 7);
 		SetTextColor(mem, RGB(100, 116, 139));
 		TextOutW(mem, left + 190, bottom + 12, L"\u2500 Daily", 7);
+
+		// Label tanggal: pertama / tengah / terakhir
+		SetTextColor(mem, app.ui.theme.textMuted);
+		auto date_lbl = [](const EmaPoint& p) {
+			const auto ymd = std::chrono::year_month_day{ p.date };
+			wchar_t b[16]{};
+			swprintf_s(b, L"%02u-%02u", static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+			return std::wstring(b);
+		};
+		const std::wstring dFirst = date_lbl(pts.front());
+		const std::wstring dMid = date_lbl(pts[pts.size() / 2]);
+		const std::wstring dLast = date_lbl(pts.back());
+		TextOutW(mem, left, bottom + 26, dFirst.c_str(), static_cast<int>(dFirst.size()));
+		SIZE msz{};
+		GetTextExtentPoint32W(mem, dMid.c_str(), static_cast<int>(dMid.size()), &msz);
+		TextOutW(mem, left + (right - left) / 2 - msz.cx / 2, bottom + 26, dMid.c_str(), static_cast<int>(dMid.size()));
+		GetTextExtentPoint32W(mem, dLast.c_str(), static_cast<int>(dLast.size()), &msz);
+		TextOutW(mem, right - msz.cx, bottom + 26, dLast.c_str(), static_cast<int>(dLast.size()));
 
 		SelectObject(mem, oldBrush);
 		SelectObject(mem, oldPen);
@@ -2352,32 +2389,69 @@ namespace {
 
 		SetTextColor(mem, app.ui.theme.textMuted);
 		SelectObject(mem, app.ui.fontBody);
-		wchar_t yTop[48]{}, yBot[48]{};
-		swprintf_s(yTop, L"%.1fM", cents_to_double(maxV) / 1e6);
-		swprintf_s(yBot, L"%.1fM", cents_to_double(minV) / 1e6);
-		TextOutW(mem, 4, top - 6, yTop, static_cast<int>(wcslen(yTop)));
-		TextOutW(mem, 4, bottom - 6, yBot, static_cast<int>(wcslen(yBot)));
 
+		// Grid horizontal per kuartil + label sumbu-Y
 		HPEN gridPen = CreatePen(PS_DOT, 1, app.ui.theme.track);
 		SelectObject(mem, gridPen);
-		MoveToEx(mem, left, bottom, nullptr); LineTo(mem, right, bottom);
-		MoveToEx(mem, left, top, nullptr);    LineTo(mem, left, bottom);
-		// garis zero
+		for (int k = 0; k <= 4; ++k) {
+			const int gy = bottom - static_cast<int>(k * (bottom - top) / 4);
+			MoveToEx(mem, left, gy, nullptr); LineTo(mem, right, gy);
+			const std::int64_t vq = minV + static_cast<std::int64_t>(
+				static_cast<double>(maxV - minV) * k / 4.0);
+			wchar_t yl[32]{};
+			swprintf_s(yl, L"%.1fM", cents_to_double(vq) / 1e6);
+			TextOutW(mem, 4, gy - 7, yl, static_cast<int>(wcslen(yl)));
+		}
+		// garis zero (lebih tegas dari grid)
 		if (minV < 0 && maxV > 0) {
 			const int zy = bottom - static_cast<int>((0 - minV) * (bottom - top) / (maxV - minV));
+			HPEN zeroPen = CreatePen(PS_SOLID, 1, RGB(148, 163, 184));
+			SelectObject(mem, zeroPen);
 			MoveToEx(mem, left, zy, nullptr); LineTo(mem, right, zy);
+			SelectObject(mem, gridPen);
+			DeleteObject(zeroPen);
 		}
 
-		HPEN linePen = CreatePen(PS_SOLID, 2, RGB(37, 99, 235));
-		SelectObject(mem, linePen);
+		// Area fill di bawah garis (poligon ke sumbu bawah)
 		const double span = static_cast<double>(maxV - minV);
+		std::vector<POINT> areaPts;
+		areaPts.reserve(series.size() + 2);
 		for (std::size_t i = 0; i < series.size(); ++i) {
 			const double tx = static_cast<double>(i) / static_cast<double>(series.size() - 1);
 			const int x = left + static_cast<int>(tx * static_cast<double>(right - left));
 			const double v = static_cast<double>(series[i].totalCents - minV);
 			const int y = bottom - static_cast<int>((v / span) * static_cast<double>(bottom - top));
-			if (i == 0) MoveToEx(mem, x, y, nullptr);
-			else LineTo(mem, x, y);
+			areaPts.push_back(POINT{ x, y });
+		}
+		if (areaPts.size() >= 2) {
+			std::vector<POINT> poly = areaPts;
+			poly.push_back(POINT{ areaPts.back().x, bottom });
+			poly.push_back(POINT{ areaPts.front().x, bottom });
+			HBRUSH brArea = CreateSolidBrush(RGB(191, 219, 254));
+			HGDIOBJ oa = SelectObject(mem, brArea);
+			HGDIOBJ opA = SelectObject(mem, GetStockObject(NULL_PEN));
+			Polygon(mem, poly.data(), static_cast<int>(poly.size()));
+			SelectObject(mem, opA);
+			SelectObject(mem, oa);
+			DeleteObject(brArea);
+		}
+
+		HPEN linePen = CreatePen(PS_SOLID, 2, RGB(37, 99, 235));
+		SelectObject(mem, linePen);
+		for (std::size_t i = 0; i < areaPts.size(); ++i) {
+			if (i == 0) MoveToEx(mem, areaPts[i].x, areaPts[i].y, nullptr);
+			else LineTo(mem, areaPts[i].x, areaPts[i].y);
+		}
+		// titik pada nilai terakhir
+		if (!areaPts.empty()) {
+			HBRUSH brDot = CreateSolidBrush(RGB(37, 99, 235));
+			HGDIOBJ od = SelectObject(mem, brDot);
+			HGDIOBJ opd = SelectObject(mem, GetStockObject(NULL_PEN));
+			const POINT& lp = areaPts.back();
+			Ellipse(mem, lp.x - 4, lp.y - 4, lp.x + 5, lp.y + 5);
+			SelectObject(mem, opd);
+			SelectObject(mem, od);
+			DeleteObject(brDot);
 		}
 
 		// label tanggal pertama & terakhir
@@ -2430,10 +2504,9 @@ namespace {
 				const int bw = static_cast<int>(std::clamp<double>(
 					static_cast<double>(std::llabs(b.balanceCents)) / static_cast<double>(maxAbs), 0.02, 1.0)
 					* static_cast<double>(cw - 150));
-				HBRUSH brC = CreateSolidBrush(kPalette[r % (sizeof(kPalette) / sizeof(kPalette[0]))]);
 				RECT bar{ cx, ry + 3, cx + bw, ry + 11 };
-				FillRect(mem, &bar, brC);
-				DeleteObject(brC);
+				fill_rounded_rect(mem, bar.left, bar.top, bar.right, bar.bottom, 4,
+					kPalette[r % (sizeof(kPalette) / sizeof(kPalette[0]))]);
 				// nama + saldo
 				SelectObject(mem, app.ui.fontBody);
 				SetTextColor(mem, app.ui.theme.textMain);
@@ -2496,15 +2569,20 @@ namespace {
 		const int n = static_cast<int>(metrics.size());
 		const int slotW = (right - left) / std::max(1, n);
 
-		// Y-axis label: max share
-		double maxShare = 0.0;
-		for (const auto& m : metrics) maxShare = std::max(maxShare, m.sharePct);
-		{
-			wchar_t yLbl[32]{};
-			swprintf_s(yLbl, L"%.0f%%", maxShare);
-			SetTextColor(mem, app.ui.theme.textMuted);
-			TextOutW(mem, 6, top - 8, yLbl, static_cast<int>(wcslen(yLbl)));
+		// Grid horizontal per 25% + label sumbu-Y
+		HPEN gridPen = CreatePen(PS_DOT, 1, app.ui.theme.track);
+		SelectObject(mem, gridPen);
+		SetTextColor(mem, app.ui.theme.textMuted);
+		SelectObject(mem, app.ui.fontBody);
+		for (int k = 1; k <= 4; ++k) {
+			const int gy = bottom - static_cast<int>(k * (bottom - top) / 4);
+			MoveToEx(mem, left, gy, nullptr); LineTo(mem, right, gy);
+			wchar_t gl[16]{};
+			const int pct = k * 25;
+			swprintf_s(gl, L"%d%%", pct);
+			TextOutW(mem, 14, gy - 7, gl, static_cast<int>(wcslen(gl)));
 		}
+		SelectObject(mem, borderPen);
 
 		std::vector<POINT> linePts;
 		linePts.reserve(metrics.size());
@@ -2515,9 +2593,8 @@ namespace {
 			const int x1 = std::max(x0 + 4, left + (i + 1) * slotW - 4);
 			const int barH = static_cast<int>((m.sharePct / 100.0) * static_cast<double>(bottom - top));
 			RECT bar{ x0, bottom - barH, x1, bottom };
-			HBRUSH brBar = CreateSolidBrush(kPalette[static_cast<std::size_t>(m.ec)]);
-			FillRect(mem, &bar, brBar);
-			DeleteObject(brBar);
+			fill_rounded_rect(mem, bar.left, bar.top, bar.right, bar.bottom, 5,
+				kPalette[static_cast<std::size_t>(m.ec)]);
 
 			const int cx = (x0 + x1) / 2;
 			const int cy = bottom - static_cast<int>((m.cumulativePct / 100.0) * static_cast<double>(bottom - top));
@@ -2530,10 +2607,30 @@ namespace {
 			TextOutW(mem, x0, bottom + 10, abbr, static_cast<int>(wcslen(abbr)));
 		}
 
+		// Garis referensi 80% (Pareto rule)
+		{
+			const int y80 = bottom - static_cast<int>(0.8 * static_cast<double>(bottom - top));
+			HPEN p80 = CreatePen(PS_DASH, 1, RGB(100, 116, 139));
+			HGDIOBJ o80 = SelectObject(mem, p80);
+			MoveToEx(mem, left, y80, nullptr); LineTo(mem, right, y80);
+			SelectObject(mem, o80);
+			DeleteObject(p80);
+		}
+
 		if (linePts.size() >= 2) {
 			HPEN pLine = CreatePen(PS_SOLID, 2, RGB(220, 38, 38));
 			SelectObject(mem, pLine);
 			Polyline(mem, linePts.data(), static_cast<int>(linePts.size()));
+			// Titik di tiap puncak kumulatif
+			HBRUSH brDot = CreateSolidBrush(RGB(220, 38, 38));
+			HGDIOBJ od = SelectObject(mem, brDot);
+			HGDIOBJ opd = SelectObject(mem, GetStockObject(NULL_PEN));
+			for (const auto& p : linePts) {
+				Ellipse(mem, p.x - 3, p.y - 3, p.x + 4, p.y + 4);
+			}
+			SelectObject(mem, opd);
+			SelectObject(mem, od);
+			DeleteObject(brDot);
 			DeleteObject(pLine);
 		}
 
@@ -2622,17 +2719,14 @@ namespace {
 
 			const int barTop = y + rowH - barH - 6;
 			RECT barBg{ 14, barTop, std::max(80, w - 18), barTop + barH };
-			HBRUSH brTrack = CreateSolidBrush(app.ui.theme.track);
-			FillRect(mem, &barBg, brTrack);
-			DeleteObject(brTrack);
+			fill_rounded_rect(mem, barBg.left, barBg.top, barBg.right, barBg.bottom, 6,
+				app.ui.theme.track);
 
 			const int fillW = static_cast<int>(std::clamp(ratio, 0.0, 1.0) * static_cast<double>(barBg.right - barBg.left));
 			COLORREF fillCol = (projRatio > 1.0) ? RGB(220, 38, 38)
 				: ((projRatio > 0.8 || ratio > 0.8) ? RGB(217, 119, 6) : RGB(13, 148, 136));
 			RECT fill{ barBg.left, barBg.top, barBg.left + fillW, barBg.bottom };
-			HBRUSH brFill = CreateSolidBrush(fillCol);
-			FillRect(mem, &fill, brFill);
-			DeleteObject(brFill);
+			fill_rounded_rect(mem, fill.left, fill.top, fill.right, fill.bottom, 5, fillCol);
 
 			// Tick pace: posisi seharusnya spend sekarang (elapsed ratio bulan).
 			if (elapsedRatio > 0.0 && elapsedRatio < 1.0 && bgt > 0) {
@@ -2926,9 +3020,8 @@ namespace {
 				DeleteObject(brT);
 				const int fillW = static_cast<int>(std::clamp(ratio, 0.0, 1.0) * barW);
 				RECT fill{ track.left, track.top, track.left + fillW, track.bottom };
-				HBRUSH brF = CreateSolidBrush(proj >= 1.0 ? RGB(220, 38, 38) : (ratio >= 0.8 ? RGB(217, 119, 6) : RGB(13, 148, 136)));
-				FillRect(mem, &fill, brF);
-				DeleteObject(brF);
+				fill_rounded_rect(mem, fill.left, fill.top, fill.right, fill.bottom, 5,
+					proj >= 1.0 ? RGB(220, 38, 38) : (ratio >= 0.8 ? RGB(217, 119, 6) : RGB(13, 148, 136)));
 				ry += rowH;
 			}
 			if (warnCount + overCount > 0) {
@@ -3027,9 +3120,7 @@ namespace {
 			const BYTE bCol = static_cast<BYTE>(254 - t * 19);
 
 			RECT box{ x, y, x + cell, y + cell };
-			HBRUSH brCell = CreateSolidBrush(RGB(rCol, gCol, bCol));
-			FillRect(mem, &box, brCell);
-			DeleteObject(brCell);
+			fill_rounded_rect(mem, box.left, box.top, box.right, box.bottom, 7, RGB(rCol, gCol, bCol));
 
 			SelectObject(mem, app.ui.fontBody);
 			SetTextColor(mem, (t > 0.55) ? RGB(255, 255, 255) : app.ui.theme.textMain);
@@ -4549,6 +4640,25 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 			if (msg.message == WM_KEYDOWN && ctrlDown && (msg.wParam == 'Y' || msg.wParam == 'y')) {
 				SendMessageW(GetAncestor(msg.hwnd, GA_ROOT), WM_COMMAND, MAKEWPARAM(ID_BTN_REDO, BN_CLICKED), 0);
 				continue;
+			}
+			if (msg.message == WM_KEYDOWN && ctrlDown && (msg.wParam == 'A' || msg.wParam == 'a')) {
+				if (msg.hwnd == g_app.ui.listExpenses) {
+					// Ctrl+A di ledger: select semua baris yang sedang terlihat
+					// (berguna untuk bulk Set Category/Account/Delete).
+					const int n = ListView_GetItemCount(g_app.ui.listExpenses);
+					for (int i = 0; i < n; ++i) {
+						ListView_SetItemState(g_app.ui.listExpenses, i, LVIS_SELECTED, LVIS_SELECTED);
+					}
+					continue;
+				}
+				// Ctrl+A di field EDIT: select semua teks (EDIT standalone tidak
+				// punya select-all bawaan — biasanya cuma jalan di dialog).
+				wchar_t clsA[32]{};
+				GetClassNameW(msg.hwnd, clsA, 32);
+				if (_wcsicmp(clsA, L"Edit") == 0) {
+					SendMessageW(msg.hwnd, EM_SETSEL, 0, static_cast<LPARAM>(-1));
+					continue;
+				}
 			}
 			if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
 				(msg.hwnd == g_app.ui.desc || msg.hwnd == g_app.ui.amount ||
