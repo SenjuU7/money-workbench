@@ -7,6 +7,8 @@
 #include "framework.h"
 #include "Sen-Money.h"
 
+#include <objidl.h>
+#include <gdiplus.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <uxtheme.h>
@@ -34,6 +36,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#pragma comment(lib, "gdiplus.lib")
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -481,6 +485,34 @@ namespace {
 		SelectObject(hdc, op);
 		SelectObject(hdc, ob);
 		DeleteObject(br);
+	}
+
+	ULONG_PTR g_gdiplusToken = 0;
+
+	// Garis anti-aliased via GDI+ — GDI LineTo/Polyline terlihat "bergerigi".
+	void draw_smooth_polyline(HDC hdc, const std::vector<POINT>& pts, COLORREF col, float width) {
+		if (pts.size() < 2) return;
+		Gdiplus::Graphics gfx(hdc);
+		gfx.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+		gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+		std::vector<Gdiplus::Point> gp;
+		gp.reserve(pts.size());
+		for (const auto& p : pts) gp.emplace_back(p.x, p.y);
+		Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(col), GetGValue(col), GetBValue(col)), width);
+		gfx.DrawLines(&pen, gp.data(), static_cast<int>(gp.size()));
+	}
+
+	// Polygon isi anti-aliased (area chart).
+	void fill_smooth_polygon(HDC hdc, const std::vector<POINT>& pts, COLORREF col) {
+		if (pts.size() < 3) return;
+		Gdiplus::Graphics gfx(hdc);
+		gfx.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+		gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+		std::vector<Gdiplus::Point> gp;
+		gp.reserve(pts.size());
+		for (const auto& p : pts) gp.emplace_back(p.x, p.y);
+		Gdiplus::SolidBrush br(Gdiplus::Color(255, GetRValue(col), GetGValue(col), GetBValue(col)));
+		gfx.FillPolygon(&br, gp.data(), static_cast<int>(gp.size()));
 	}
 
 	// Reformat ribuan live. Murni digit -> langsung dikelompokkan.
@@ -2238,23 +2270,22 @@ namespace {
 		SelectObject(mem, borderPen);
 		MoveToEx(mem, left, top, nullptr); LineTo(mem, left, bottom);
 
-		auto draw_series = [&](COLORREF color, int width, auto getter) {
-			HPEN p = CreatePen(PS_SOLID, width, color);
-			SelectObject(mem, p);
+		auto series_pts = [&](auto getter) {
+			std::vector<POINT> v;
+			v.reserve(pts.size());
 			for (std::size_t i = 0; i < pts.size(); ++i) {
 				const double tx = static_cast<double>(i) / static_cast<double>(pts.size() - 1);
 				const int x = left + static_cast<int>(tx * static_cast<double>(right - left));
 				const double val = std::max(0.0, getter(pts[i]));
 				const int y = bottom - static_cast<int>((val / maxY) * static_cast<double>(bottom - top));
-				if (i == 0) MoveToEx(mem, x, y, nullptr);
-				else LineTo(mem, x, y);
+				v.push_back(POINT{ x, y });
 			}
-			DeleteObject(p);
-			};
+			return v;
+		};
 
-		draw_series(RGB(148, 163, 184), 1, [](const EmaPoint& p) { return p.actualCents; });
-		draw_series(RGB(37, 99, 235), 2, [](const EmaPoint& p) { return p.ema10; });
-		draw_series(RGB(217, 119, 6), 2, [](const EmaPoint& p) { return p.ema20; });
+		draw_smooth_polyline(mem, series_pts([](const EmaPoint& p) { return p.actualCents; }), RGB(148, 163, 184), 1.0f);
+		draw_smooth_polyline(mem, series_pts([](const EmaPoint& p) { return p.ema10; }), RGB(37, 99, 235), 2.0f);
+		draw_smooth_polyline(mem, series_pts([](const EmaPoint& p) { return p.ema20; }), RGB(217, 119, 6), 2.0f);
 
 		SelectObject(mem, app.ui.fontBody);
 		SetTextColor(mem, RGB(37, 99, 235));
@@ -2382,7 +2413,7 @@ namespace {
 
 		const int left = 90;
 		// Sisakan panel kanan untuk komposisi akun jika lebar cukup.
-		const int compW = (w >= 780) ? 260 : 0;
+		const int compW = (w >= 860) ? 320 : 0;
 		const int right = std::max(left + 20, w - 20 - compW);
 		const int top = 16;
 		const int bottom = std::max(top + 20, h - 30);
@@ -2427,21 +2458,10 @@ namespace {
 			std::vector<POINT> poly = areaPts;
 			poly.push_back(POINT{ areaPts.back().x, bottom });
 			poly.push_back(POINT{ areaPts.front().x, bottom });
-			HBRUSH brArea = CreateSolidBrush(RGB(191, 219, 254));
-			HGDIOBJ oa = SelectObject(mem, brArea);
-			HGDIOBJ opA = SelectObject(mem, GetStockObject(NULL_PEN));
-			Polygon(mem, poly.data(), static_cast<int>(poly.size()));
-			SelectObject(mem, opA);
-			SelectObject(mem, oa);
-			DeleteObject(brArea);
+			fill_smooth_polygon(mem, poly, RGB(191, 219, 254));
 		}
 
-		HPEN linePen = CreatePen(PS_SOLID, 2, RGB(37, 99, 235));
-		SelectObject(mem, linePen);
-		for (std::size_t i = 0; i < areaPts.size(); ++i) {
-			if (i == 0) MoveToEx(mem, areaPts[i].x, areaPts[i].y, nullptr);
-			else LineTo(mem, areaPts[i].x, areaPts[i].y);
-		}
+		draw_smooth_polyline(mem, areaPts, RGB(37, 99, 235), 2.0f);
 		// titik pada nilai terakhir
 		if (!areaPts.empty()) {
 			HBRUSH brDot = CreateSolidBrush(RGB(37, 99, 235));
@@ -2471,11 +2491,11 @@ namespace {
 
 		// ---- Komposisi per akun (panel kanan) ----
 		if (compW > 0 && !app.netWorth.accounts.empty()) {
-			const int cx = right + 28;
-			const int cw = compW - 32;
+			const int px = right + 24;          // padding kiri panel
+			const int pw = w - px - 14;         // lebar panel sampai tepi
 			SelectObject(mem, app.ui.fontBold);
 			SetTextColor(mem, app.ui.theme.textMain);
-			TextOutW(mem, cx, 10, L"Composition", 11);
+			TextOutW(mem, px, 10, L"Composition", 11);
 
 			std::vector<std::size_t> ord(app.netWorth.accounts.size());
 			for (std::size_t i = 0; i < ord.size(); ++i) ord[i] = i;
@@ -2489,47 +2509,78 @@ namespace {
 
 			HPEN divPen = CreatePen(PS_SOLID, 1, app.ui.theme.border);
 			HGDIOBJ odv = SelectObject(mem, divPen);
-			MoveToEx(mem, right + 14, 6, nullptr);
-			LineTo(mem, right + 14, bottom + 10);
+			MoveToEx(mem, right + 12, 6, nullptr);
+			LineTo(mem, right + 12, bottom + 10);
 			SelectObject(mem, odv);
 			DeleteObject(divPen);
 
-			const int rowH2 = 22;
-			const int maxRows = std::max(0, (bottom + 8 - 36) / rowH2);
+			// Tiap baris: nama + saldo di atas, bar penuh di bawah.
+			// rowH menyesuaikan jumlah akun agar semua muat tanpa scroll.
+			const int availH = bottom + 8 - 34;
+			const int nAcc = static_cast<int>(ord.size());
+			int rowH2 = 42;
+			bool compact = false;
+			if (nAcc > 0 && availH / nAcc < 34) {
+				// Terlalu banyak akun: baris kompak 1 baris (nama + saldo).
+				compact = true;
+				rowH2 = std::clamp(availH / nAcc, 18, 26);
+			}
+			else if (nAcc > 0) {
+				rowH2 = std::clamp(availH / nAcc, 30, 42);
+			}
+			const int maxRows = std::max(0, availH / rowH2);
 			const std::size_t shown = std::min<std::size_t>(ord.size(), static_cast<std::size_t>(maxRows));
 			for (std::size_t r = 0; r < shown; ++r) {
 				const auto& b = app.netWorth.accounts[ord[r]];
-				const int ry = 36 + static_cast<int>(r) * rowH2;
-				// bar proporsional thd saldo absolut terbesar
-				const int bw = static_cast<int>(std::clamp<double>(
-					static_cast<double>(std::llabs(b.balanceCents)) / static_cast<double>(maxAbs), 0.02, 1.0)
-					* static_cast<double>(cw - 150));
-				RECT bar{ cx, ry + 3, cx + bw, ry + 11 };
-				fill_rounded_rect(mem, bar.left, bar.top, bar.right, bar.bottom, 4,
-					kPalette[r % (sizeof(kPalette) / sizeof(kPalette[0]))]);
-				// nama + saldo
+				const int ry = 34 + static_cast<int>(r) * rowH2;
+
 				SelectObject(mem, app.ui.fontBody);
-				SetTextColor(mem, app.ui.theme.textMain);
-				const std::wstring nm = fit_text_w(mem, app.ui.fontBody, utf8_to_wide(b.name), cw - 160);
-				TextOutW(mem, cx, ry + 13, nm.c_str(), static_cast<int>(nm.size()));
 				std::wstring balW = format_cents_w(b.balanceCents);
 				SIZE bsz{};
 				GetTextExtentPoint32W(mem, balW.c_str(), static_cast<int>(balW.size()), &bsz);
-				TextOutW(mem, cx + cw - bsz.cx, ry + 13, balW.c_str(), static_cast<int>(balW.size()));
+				const int nameMaxW = pw - bsz.cx - 12;
+
+				if (compact) {
+					// Baris tunggal: kotak warna + nama + saldo
+					SetTextColor(mem, app.ui.theme.textMain);
+					const std::wstring nm = fit_text_w(mem, app.ui.fontBody, utf8_to_wide(b.name), nameMaxW - 18);
+					TextOutW(mem, px + 14, ry + 3, nm.c_str(), static_cast<int>(nm.size()));
+					SetTextColor(mem, kPalette[r % (sizeof(kPalette) / sizeof(kPalette[0]))]);
+					TextOutW(mem, px, ry + 3, L"■", 1);
+					SetTextColor(mem, app.ui.theme.textMuted);
+					TextOutW(mem, px + pw - bsz.cx, ry + 3, balW.c_str(), static_cast<int>(balW.size()));
+					continue;
+				}
+
+				// Baris 1: nama (kiri) + saldo (kanan)
+				SetTextColor(mem, app.ui.theme.textMain);
+				const std::wstring nm = fit_text_w(mem, app.ui.fontBody, utf8_to_wide(b.name), nameMaxW);
+				TextOutW(mem, px, ry, nm.c_str(), static_cast<int>(nm.size()));
+				SetTextColor(mem, app.ui.theme.textMuted);
+				TextOutW(mem, px + pw - bsz.cx, ry, balW.c_str(), static_cast<int>(balW.size()));
+
+				// Baris 2: bar proporsional terhadap saldo absolut terbesar
+				const int by = ry + 17;
+				const int bh = 9;
+				const double frac = std::clamp<double>(
+					static_cast<double>(std::llabs(b.balanceCents)) / static_cast<double>(maxAbs),
+					0.015, 1.0);
+				const int bw = static_cast<int>(frac * static_cast<double>(pw));
+				fill_rounded_rect(mem, px, by, px + bw, by + bh, 4,
+					kPalette[r % (sizeof(kPalette) / sizeof(kPalette[0]))]);
 			}
 			if (ord.size() > shown) {
 				SelectObject(mem, app.ui.fontBody);
 				SetTextColor(mem, app.ui.theme.textMuted);
 				wchar_t more[48]{};
-				swprintf_s(more, L"+%zu more", ord.size() - shown);
-				TextOutW(mem, cx, 36 + static_cast<int>(shown) * rowH2, more, static_cast<int>(wcslen(more)));
+				swprintf_s(more, L"+%zu more (see table below)", ord.size() - shown);
+				TextOutW(mem, px, 34 + static_cast<int>(shown) * rowH2, more, static_cast<int>(wcslen(more)));
 			}
 		}
 
 		SelectObject(mem, oldBrush);
 		SelectObject(mem, oldPen);
 		DeleteObject(gridPen);
-		DeleteObject(linePen);
 		DeleteObject(borderPen);
 		BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 		SelectObject(mem, oldBmp);
@@ -2618,9 +2669,7 @@ namespace {
 		}
 
 		if (linePts.size() >= 2) {
-			HPEN pLine = CreatePen(PS_SOLID, 2, RGB(220, 38, 38));
-			SelectObject(mem, pLine);
-			Polyline(mem, linePts.data(), static_cast<int>(linePts.size()));
+			draw_smooth_polyline(mem, linePts, RGB(220, 38, 38), 2.0f);
 			// Titik di tiap puncak kumulatif
 			HBRUSH brDot = CreateSolidBrush(RGB(220, 38, 38));
 			HGDIOBJ od = SelectObject(mem, brDot);
@@ -2631,7 +2680,6 @@ namespace {
 			SelectObject(mem, opd);
 			SelectObject(mem, od);
 			DeleteObject(brDot);
-			DeleteObject(pLine);
 		}
 
 		SelectObject(mem, oldPen);
@@ -4606,6 +4654,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 	icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES;
 	InitCommonControlsEx(&icc);
 
+	Gdiplus::GdiplusStartupInput gdipSi{};
+	Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdipSi, nullptr);
+
 	LoadStringW(hInstance, IDS_APP_TITLE, szTitle, MAX_LOADSTRING);
 	LoadStringW(hInstance, IDC_SENMONEY, szWindowClass, MAX_LOADSTRING);
 	MyRegisterClass(hInstance);
@@ -4686,6 +4737,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 	if (g_app.ui.theme.brCard) DeleteObject(g_app.ui.theme.brCard);
 	if (g_app.ui.theme.brEdit) DeleteObject(g_app.ui.theme.brEdit);
 	g_app.controller.reset();
+	Gdiplus::GdiplusShutdown(g_gdiplusToken);
 	return static_cast<int>(msg.wParam);
 }
 
